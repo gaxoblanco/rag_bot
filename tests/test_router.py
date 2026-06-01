@@ -149,6 +149,11 @@ class TestGuardiaRelevancia:
 
 
 # ── guardia_salida ────────────────────────────────────────────────────────────
+# Lógica B — invertida: busca señales NEGATIVAS en lugar de positivas.
+# Respuestas con keywords del perfil → pasan siempre.
+# Respuestas con señales off-topic claras → bloquean.
+# Respuestas ambiguas (ni keywords ni off-topic) → pasan (permisivo).
+# El juez LLM en rag_chain.py maneja el caso fino de respuestas largas ambiguas.
 
 class TestGuardiaSalida:
 
@@ -161,14 +166,26 @@ class TestGuardiaSalida:
         assert guardia_salida(respuesta) is True
 
     def test_respuesta_generica_sin_perfil_falla(self):
+        # Señal off-topic clara — debe bloquear
         respuesta = "El clima hoy es soleado con temperatura de 25 grados."
         assert guardia_salida(respuesta) is False
 
-    def test_respuesta_vacia_falla(self):
-        assert guardia_salida("") is False
+    def test_respuesta_vacia_pasa_como_ambigua(self):
+        # Lógica B: vacío es ambiguo → pasa. El juez en rag_chain maneja esto.
+        # Una respuesta vacía no tiene señales off-topic → no bloquear en router.
+        assert guardia_salida("") is True
 
-    def test_respuesta_corta_sin_keywords_falla(self):
-        assert guardia_salida("No lo sé.") is False
+    def test_respuesta_corta_ambigua_pasa(self):
+        # "No lo sé." es ambigua — ni keywords ni off-topic → pasa (permisivo)
+        # El juez LLM en rag_chain decide si es realmente off-topic
+        assert guardia_salida("No lo sé.") is True
+
+    def test_respuesta_buenos_modales_pasa(self):
+        assert guardia_salida("Gracias por preguntar.") is True
+
+    def test_respuesta_sin_keywords_activa_juez(self):
+        # Sin keywords del perfil → guardia devuelve False → activa juez en rag_chain
+        assert guardia_salida("No tengo acceso a internet para darte esa info.") is False
 
 
 # ── clasificar_fuentes ────────────────────────────────────────────────────────

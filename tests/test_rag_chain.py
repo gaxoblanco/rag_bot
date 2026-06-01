@@ -26,8 +26,8 @@ Estrategia de mock:
     - Las funciones de router corren reales (ya testeadas, pura lógica sin I/O)
 
 Correr:
-    pytest tests/test_rag_chain.py -v
-    pytest tests/test_rag_chain.py -v --tb=short
+    docker compose -f docker/docker-compose.yml exec api pytest tests/test_rag_chain.py -v
+    docker compose -f docker/docker-compose.yml exec api pytest tests/test_rag_chain.py -v --tb=short
 """
 
 import pytest
@@ -301,8 +301,14 @@ class TestErrorLLM:
 
 class TestGuardiaSalida:
 
-    def test_respuesta_offtopic_del_llm_bloqueada(self):
-        """Si el LLM genera una respuesta sin keywords del perfil → blocked: True."""
+    def test_respuesta_offtopic_del_llm_manejada(self):
+        """
+        Si el LLM genera una respuesta off-topic:
+        - La guardia de salida (keywords) no la aprueba
+        - El juez LLM evalúa y decide
+        - Con señal off-topic clara → puede bloquear o redirigir
+        El test verifica que la respuesta no pase tal cual — o blocked o redirigida.
+        """
         from app.rag_chain import responder
         vs_mock = _make_vectorstore_mock("Trabajé con Python y FastAPI.")
         with patch("app.rag_chain._get_vectorstore", return_value=vs_mock), \
@@ -310,7 +316,10 @@ class TestGuardiaSalida:
              _PATCH_GITHUB, _PATCH_HF:
             resultado = responder("qué tecnologías usás?")
 
-        assert resultado["blocked"] is True
+        # Con lógica B + juez: puede bloquear (blocked=True) o redirigir (blocked=False
+        # pero con sufijo). En ambos casos la respuesta no debe ser solo el clima.
+        if not resultado["blocked"]:
+            assert "clima" not in resultado["answer"].lower() or                    any(w in resultado["answer"].lower() for w in ["proyecto", "stack", "experiencia", "por dónde"]),                 "Respuesta off-topic pasó sin redirección"
 
     def test_respuesta_valida_del_llm_no_bloqueada(self):
         """Si el LLM genera una respuesta con keywords del perfil → blocked: False."""
