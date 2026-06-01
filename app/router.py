@@ -369,7 +369,11 @@ _BUENOS_MODALES = [
 def guardia_salida(respuesta: str) -> bool:
     """
     Retorna True si la respuesta es válida — dejar pasar.
-    Retorna False si la respuesta no tiene relación con Gastón — bloquear.
+    Retorna False si no tiene keywords del perfil — activa el juez LLM en rag_chain.
+
+    El juez LLM (segunda llamada) decide si la respuesta larga sin keywords
+    es válida o debe redirigirse. La lista de keywords es el filtro rápido;
+    el juez es el filtro fino para casos ambiguos.
 
     Casos que siempre dejan pasar:
         - Respuestas de buenos modales o saludos (hasta 30 palabras)
@@ -377,20 +381,20 @@ def guardia_salida(respuesta: str) -> bool:
     """
     texto = respuesta.lower().strip()
 
-    # Respuestas de buenos modales — límite ampliado a 30 palabras
-    # porque el modelo puede responder "Hola, soy Gastón. ¿En qué te puedo ayudar?"
+    # Buenos modales — siempre dejar pasar
     if len(texto.split()) <= 30:
         for saludo in _BUENOS_MODALES:
             if saludo in texto:
                 print("[guardia_salida] Buenos modales detectados — dejando pasar")
                 return True
 
-    # Verificar al menos una keyword válida
+    # Keyword del perfil → pasar
     for keyword in _RESPUESTA_VALIDA_KEYWORDS:
         if keyword in texto:
             return True
 
-    print("[guardia_salida] Respuesta fuera de foco — bloqueando")
+    # Sin keywords → activar juez en rag_chain
+    print("[guardia_salida] Sin keywords — activando juez")
     return False
 
 
