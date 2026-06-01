@@ -108,6 +108,60 @@ _CTA_NEUTRO = (
     "el botón de WhatsApp está disponible para agendar un meet."
 )
 
+_RESPUESTAS_BLOQUEADO = [
+    "Solo puedo responder preguntas sobre Gastón Blanco y su perfil profesional.",
+    "Esa pregunta está fuera de lo que puedo responder. Preguntame sobre mis proyectos, stack o experiencia.",
+    "No tengo información sobre eso. Podés preguntarme sobre mis proyectos, tecnologías o experiencia laboral.",
+]
+
+def _respuesta_bloqueado() -> str:
+    """
+    Rota entre variantes para no repetir el mismo mensaje dos veces seguidas.
+    Revisa el último turno del historial para elegir una variante distinta.
+    """
+    if not _historial:
+        return _RESPUESTAS_BLOQUEADO[0]
+    ultimo_answer = _historial[-1].get("respuesta", "")
+    for variante in _RESPUESTAS_BLOQUEADO:
+        if variante not in ultimo_answer:
+            return variante
+    return _RESPUESTAS_BLOQUEADO[0]
+
+
+def _guardar_bloqueo(pregunta: str, respuesta: str) -> None:
+    """Guarda un turno bloqueado en el historial para que la rotación funcione."""
+    _historial.append({
+        "pregunta":        pregunta,
+        "respuesta":       respuesta,
+        "proyecto_activo": None,
+        "bloqueado":       True,
+    })
+
+
+_SUFIJOS_REDIRECCION = [
+    " Pero sí sé sobre los proyectos y experiencia de Gastón — ¿te cuento algo de eso?",
+    " Lo que sí puedo contarte es sobre mis proyectos, stack o experiencia. ¿Por dónde arrancamos?",
+    " Si querés, puedo contarte sobre Viner, el RAG bot, o mi experiencia profesional.",
+]
+
+def _redirigir_respuesta(respuesta_llm: str) -> str:
+    """
+    Cuando el LLM generó una respuesta coherente pero fuera de foco,
+    en lugar de reemplazarla, le agrega un sufijo de redirección.
+    Rota entre sufijos para no sonar repetitivo.
+    """
+    if not _historial:
+        sufijo = _SUFIJOS_REDIRECCION[0]
+    else:
+        ultimo = _historial[-1].get("respuesta", "")
+        sufijo = _SUFIJOS_REDIRECCION[0]
+        for s in _SUFIJOS_REDIRECCION:
+            if s not in ultimo:
+                sufijo = s
+                break
+    return respuesta_llm.rstrip() + sufijo
+
+
 def _obtener_cta(intent: str) -> str:
     """Retorna el bloque de cierre correspondiente al intent del visitante."""
     if intent == "recruiter":
@@ -481,8 +535,10 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     if not guardia_entrada(pregunta):
         _trace["guardia_entrada"]  = False
         _trace["bloqueado_en"]     = "guardia_entrada"
+        msg = _respuesta_bloqueado()
+        # Injections NO se guardan en historial — no acumulamos contexto de ataques
         return {
-            "answer" : RESPUESTA_FUERA_DE_FOCO,
+            "answer" : msg,
             "sources": [],
             "blocked": True,
             **({"trace": _trace} if include_trace else {}),
@@ -496,8 +552,10 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     if not hay_historial and not guardia_relevancia(pregunta):
         _trace["guardia_relevancia"] = False
         _trace["bloqueado_en"]       = "guardia_relevancia"
+        msg = _respuesta_bloqueado()
+        _guardar_bloqueo(pregunta, msg)
         return {
-            "answer" : RESPUESTA_FUERA_DE_FOCO,
+            "answer" : msg,
             "sources": [],
             "blocked": True,
             **({"trace": _trace} if include_trace else {}),
@@ -647,23 +705,28 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         if not hay_historial_activo:
             _trace["guardia_salida"] = False
             _trace["bloqueado_en"]   = "guardia_salida"
+            msg = _respuesta_bloqueado()
+            _guardar_bloqueo(pregunta, msg)
             return {
-                "answer" : RESPUESTA_FUERA_DE_FOCO,
+                "answer" : msg,
                 "sources": [],
                 "blocked": True,
                 **({"trace": _trace} if include_trace else {}),
             }
-        # Con historial — solo bloquear si la respuesta es muy corta (≤5 palabras)
-        if len(respuesta.strip().split()) <= 5:
+        # Con historial y respuesta muy corta (≤3 palabras) — bloquear con rotación
+        if len(respuesta.strip().split()) <= 3:
             _trace["guardia_salida"] = False
             _trace["bloqueado_en"]   = "guardia_salida"
+            msg = _respuesta_bloqueado()
+            _guardar_bloqueo(pregunta, msg)
             return {
-                "answer" : RESPUESTA_FUERA_DE_FOCO,
+                "answer" : msg,
                 "sources": [],
                 "blocked": True,
                 **({"trace": _trace} if include_trace else {}),
             }
-        # Respuesta larga sin keywords pero con historial — dejar pasar
+        # Con historial y respuesta larga — redirigir en lugar de bloquear
+        respuesta = _redirigir_respuesta(respuesta)
 
     # 7. Guardar en historial — proyecto_activo detectado en la respuesta
     proyecto_detectado = detectar_proyecto(respuesta) or detectar_proyecto(pregunta)
