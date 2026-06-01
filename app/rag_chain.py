@@ -138,28 +138,38 @@ def _guardar_bloqueo(pregunta: str, respuesta: str) -> None:
     })
 
 
-_SUFIJOS_REDIRECCION = [
-    " Pero sí sé sobre los proyectos y experiencia de Gastón — ¿te cuento algo de eso?",
-    " Lo que sí puedo contarte es sobre mis proyectos, stack o experiencia. ¿Por dónde arrancamos?",
-    " Si querés, puedo contarte sobre Viner, el RAG bot, o mi experiencia profesional.",
-]
+# ── LLM juez de relevancia ───────────────────────────────────────────────────
+# Segunda llamada al LLM para validar que la respuesta sea sobre el perfil.
+# Solo se activa cuando guardia_salida (keywords) no aprueba.
+# Prompt minimalista — solo devuelve SI o NO.
+# Fallback permisivo: si el juez falla, deja pasar.
 
-def _redirigir_respuesta(respuesta_llm: str) -> str:
-    """
-    Cuando el LLM generó una respuesta coherente pero fuera de foco,
-    en lugar de reemplazarla, le agrega un sufijo de redirección.
-    Rota entre sufijos para no sonar repetitivo.
-    """
-    if not _historial:
-        sufijo = _SUFIJOS_REDIRECCION[0]
-    else:
-        ultimo = _historial[-1].get("respuesta", "")
-        sufijo = _SUFIJOS_REDIRECCION[0]
-        for s in _SUFIJOS_REDIRECCION:
-            if s not in ultimo:
-                sufijo = s
-                break
-    return respuesta_llm.rstrip() + sufijo
+_PROMPT_JUEZ = """Sos un validador. Determiná si la respuesta es sobre el perfil profesional de Gastón Blanco (proyectos, stack, experiencia, tecnologías, objetivos, contacto).
+
+Pregunta: {pregunta}
+Respuesta: {respuesta}
+
+¿La respuesta es sobre el perfil profesional de Gastón Blanco?
+Respondé ÚNICAMENTE con SI o NO."""
+
+def _juez_relevancia(pregunta: str, respuesta: str) -> bool:
+    """Segunda llamada al LLM para validar relevancia. Fallback permisivo."""
+    try:
+        llm = _get_llm()
+        prompt = _PROMPT_JUEZ.format(
+            pregunta=pregunta[:200],
+            respuesta=respuesta[:400],
+        )
+        resultado = llm.invoke(prompt) if hasattr(llm, "invoke") else llm._call(prompt)
+        if hasattr(resultado, "content"):
+            resultado = resultado.content
+        clean = str(resultado).strip().upper()
+        es_valido = clean.startswith("SI") or clean.startswith("SÍ")
+        print(f"[juez] '{clean[:10]}' → {'válido' if es_valido else 'inválido'}")
+        return es_valido
+    except Exception as e:
+        print(f"[juez] Error — fallback permisivo: {e}")
+        return True
 
 
 def _obtener_cta(intent: str) -> str:
@@ -536,7 +546,7 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         _trace["guardia_entrada"]  = False
         _trace["bloqueado_en"]     = "guardia_entrada"
         msg = _respuesta_bloqueado()
-        # Injections NO se guardan en historial — no acumulamos contexto de ataques
+        # Injections NO se guardan en historial
         return {
             "answer" : msg,
             "sources": [],
@@ -696,37 +706,25 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         }
 
     # 6. Guardia de salida
-    # Sin historial: exige keywords del perfil en la respuesta.
-    # Con historial: solo bloquea respuestas muy cortas sin keywords —
-    # el contexto conversacional garantiza que estamos hablando del perfil.
-    # Ejemplo válido con historial: "Tardé 3 meses en desarrollarlo."
+    # Si guardia_salida (keywords) no aprueba:
+    #   - Respuesta ≤3 palabras → bloquear directo
+    #   - Respuesta larga → consultar al juez LLM (segunda llamada)
+    #     Juez dice NO → redirigir con sufijo
+    #     Juez dice SI o falla → dejar pasar
     if not guardia_salida(respuesta):
-        hay_historial_activo = len(_historial) > 0
-        if not hay_historial_activo:
-            _trace["guardia_salida"] = False
-            _trace["bloqueado_en"]   = "guardia_salida"
-            msg = _respuesta_bloqueado()
-            _guardar_bloqueo(pregunta, msg)
-            return {
-                "answer" : msg,
-                "sources": [],
-                "blocked": True,
-                **({"trace": _trace} if include_trace else {}),
-            }
-        # Con historial y respuesta muy corta (≤3 palabras) — bloquear con rotación
         if len(respuesta.strip().split()) <= 3:
             _trace["guardia_salida"] = False
             _trace["bloqueado_en"]   = "guardia_salida"
-            msg = _respuesta_bloqueado()
-            _guardar_bloqueo(pregunta, msg)
             return {
-                "answer" : msg,
+                "answer" : RESPUESTA_FUERA_DE_FOCO,
                 "sources": [],
                 "blocked": True,
                 **({"trace": _trace} if include_trace else {}),
             }
-        # Con historial y respuesta larga — redirigir en lugar de bloquear
-        respuesta = _redirigir_respuesta(respuesta)
+        if not _juez_relevancia(pregunta, respuesta):
+            _trace["guardia_salida"] = False
+            _trace["bloqueado_en"]   = "guardia_salida_juez"
+            respuesta = respuesta.rstrip() + " Lo que sí puedo contarte es sobre mis proyectos, stack o experiencia. ¿Por dónde arrancamos?"
 
     # 7. Guardar en historial — proyecto_activo detectado en la respuesta
     proyecto_detectado = detectar_proyecto(respuesta) or detectar_proyecto(pregunta)
