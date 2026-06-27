@@ -34,7 +34,7 @@ from collections import deque
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import chromadb
-from langchain_ollama import OllamaEmbeddings, ChatOllama
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
 from langchain.prompts import PromptTemplate
 from langchain.schema.output_parser import StrOutputParser
@@ -138,40 +138,6 @@ def _guardar_bloqueo(pregunta: str, respuesta: str) -> None:
     })
 
 
-# ── LLM juez de relevancia ───────────────────────────────────────────────────
-# Segunda llamada al LLM para validar que la respuesta sea sobre el perfil.
-# Solo se activa cuando guardia_salida (keywords) no aprueba.
-# Prompt minimalista — solo devuelve SI o NO.
-# Fallback permisivo: si el juez falla, deja pasar.
-
-_PROMPT_JUEZ = """Sos un validador. Determiná si la respuesta es sobre el perfil profesional de Gastón Blanco (proyectos, stack, experiencia, tecnologías, objetivos, contacto).
-
-Pregunta: {pregunta}
-Respuesta: {respuesta}
-
-¿La respuesta es sobre el perfil profesional de Gastón Blanco?
-Respondé ÚNICAMENTE con SI o NO."""
-
-def _juez_relevancia(pregunta: str, respuesta: str) -> bool:
-    """Segunda llamada al LLM para validar relevancia. Fallback permisivo."""
-    try:
-        llm = _get_llm()
-        prompt = _PROMPT_JUEZ.format(
-            pregunta=pregunta[:200],
-            respuesta=respuesta[:400],
-        )
-        resultado = llm.invoke(prompt) if hasattr(llm, "invoke") else llm._call(prompt)
-        if hasattr(resultado, "content"):
-            resultado = resultado.content
-        clean = str(resultado).strip().upper()
-        es_valido = clean.startswith("SI") or clean.startswith("SÍ")
-        print(f"[juez] '{clean[:10]}' → {'válido' if es_valido else 'inválido'}")
-        return es_valido
-    except Exception as e:
-        print(f"[juez] Error — fallback permisivo: {e}")
-        return True
-
-
 def _obtener_cta(intent: str) -> str:
     """Retorna el bloque de cierre correspondiente al intent del visitante."""
     if intent == "recruiter":
@@ -224,6 +190,7 @@ Mal: "Con gusto te cuento sobre mis proyectos."
 Mal: "Claro, puedo contarte sobre..."
 Bien: "En Flextech desarrollé una landing page completa como freelance — diseño en Figma, HTML, CSS, JavaScript y PHP, de punta a punta sin equipo. Fue mi primer proyecto gestionado de punta a punta solo."
 Bien: "Empecé a programar en 2020 via Argentina Programa. El primer trabajo fue en That Day in London, donde fui responsable de front-end y diseño durante 14 meses."
+
 No uses listas numeradas ni viñetas salvo que la pregunta lo requiera explícitamente.
 Si te preguntan qué preferís entre dos tecnologías, respondé con cuál usaste
 y por qué, basándote solo en lo que dice el contexto. No expreses preferencias abstractas.
@@ -258,23 +225,13 @@ Respuesta:""")
 
 def _init_vectorstore() -> Chroma:
     """Conecta al ChromaDB y retorna el vectorstore listo para consultas."""
-    """ 1. Manda "qué proyectos tenés?" → Ollama → recibe vector
-        2. Manda ese vector → ChromaDB → "dame los 8 más similares"
-        3. ChromaDB responde con los chunks
-        4. El objeto te los devuelve como lista de Documents 
-    """
-
-    # 1 - Conectar a ChromaDB usando el cliente HTTP
     cliente = chromadb.HttpClient(
         host=config.CHROMA_HOST,
         port=config.CHROMA_PORT,
     )
-    # 2 - Configurar embeddings con OllamaEmbeddings apuntando al modelo local
-    embeddings = OllamaEmbeddings(
-        model=config.OLLAMA_EMBEDDING_MODEL,
-        base_url=config.OLLAMA_BASE_URL,
+    embeddings = HuggingFaceEmbeddings(
+        model_name=config.EMBEDDING_MODEL,
     )
-    # 3 - Crear el vectorstore de Chroma usando el cliente y los embeddings
     return Chroma(
         client=cliente,
         collection_name=config.CHROMA_COLLECTION,
@@ -282,7 +239,13 @@ def _init_vectorstore() -> Chroma:
     )
 
 def _init_llm():
-    """Inicializa el modelo según MODEL_PROVIDER en config."""
+    """
+    Inicializa el modelo según MODEL_PROVIDER en config.
+
+    Valores soportados en .env:
+        MODEL_PROVIDER=huggingface  — HuggingFace Inference API via Novita (producción)
+        MODEL_PROVIDER=ollama       — Ollama local (desarrollo)
+    """
     if config.MODEL_PROVIDER == "huggingface":
         from langchain_core.language_models.llms import LLM
         from huggingface_hub import InferenceClient
@@ -312,11 +275,18 @@ def _init_llm():
 
         return HFInferenceLLM()
 
-    # Default: Ollama local
-    print(f"[llm] Provider: Ollama — {config.MODEL_NAME}")
-    return ChatOllama(
-        model=config.MODEL_NAME,
-        base_url=config.OLLAMA_BASE_URL,
+    if config.MODEL_PROVIDER == "ollama":
+        from langchain_ollama import OllamaLLM
+
+        print(f"[llm] Provider: Ollama — {config.MODEL_NAME}")
+        return OllamaLLM(
+            base_url=config.OLLAMA_BASE_URL,
+            model=config.MODEL_NAME,
+        )
+
+    raise ValueError(
+        f"MODEL_PROVIDER='{config.MODEL_PROVIDER}' no reconocido. "
+        "Valores válidos: 'huggingface' | 'ollama'"
     )
 
 # Inicialización lazy — se crean en el primer uso
@@ -337,12 +307,16 @@ def _get_llm():
 
 # ── Construcción de contexto ──────────────────────────────────────────────────
 
-def _contexto_chromadb(query: str) -> tuple[str, list[str]]:
+def _contexto_chromadb(query: str) -> tuple[str, list[str], list[str]]:
     """
     Busca en ChromaDB los chunks más relevantes para la query.
     La query puede ser la pregunta original o una versión enriquecida
     con el proyecto activo del historial.
-    Retorna (texto_contexto, lista_de_fuentes).
+    Retorna (texto_contexto, lista_de_fuentes, chunks_raw).
+
+    FIX: el campo de metadata es "fuente", no "source".
+    El default "chromadb" era un fallback silencioso que ocultaba
+    que los nombres reales de archivo nunca se estaban devolviendo.
     """
     vectorstore = _get_vectorstore()
     docs        = vectorstore.max_marginal_relevance_search(
@@ -355,9 +329,10 @@ def _contexto_chromadb(query: str) -> tuple[str, list[str]]:
     if not docs:
         return "", [], []
 
-    contexto    = "\n\n".join(doc.page_content for doc in docs)
-    fuentes     = list({doc.metadata.get("source", "chromadb") for doc in docs})
-    chunks_raw  = [doc.page_content for doc in docs]
+    contexto   = "\n\n".join(doc.page_content for doc in docs)
+    # FIX: usar "fuente" (campo real en ingest.py) en lugar de "source"
+    fuentes    = list({doc.metadata.get("fuente", "chromadb") for doc in docs})
+    chunks_raw = [doc.page_content for doc in docs]
     return contexto, fuentes, chunks_raw
 
 
@@ -369,7 +344,6 @@ def _contexto_chromadb_otros_proyectos(pregunta: str, proyecto_activo: str) -> s
     si el proyecto activo está agotado temáticamente.
     """
     vectorstore = _get_vectorstore()
-    # Buscar sin enriquecer con el proyecto activo — query amplia sobre el perfil
     docs = vectorstore.max_marginal_relevance_search(
         pregunta,
         k=6,
@@ -391,7 +365,7 @@ def _contexto_chromadb_otros_proyectos(pregunta: str, proyecto_activo: str) -> s
     return "\n\n".join(doc.page_content for doc in otros[:4])
 
 
-def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[str]]:
+def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[str], list[str]]:
     """
     Consulta todas las fuentes activas y construye dos bloques de contexto:
 
@@ -402,7 +376,7 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
     context_referencia — contexto general: otros chunks de ChromaDB,
                          GitHub y HuggingFace.
 
-    Retorna (context_proyecto, context_referencia, fuentes_consultadas).
+    Retorna (context_proyecto, context_referencia, fuentes_consultadas, chunks_raw).
     """
     fuentes_usadas  = []
     ctx_proyecto    = ""
@@ -421,7 +395,6 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
 
     # Sin historial y con deixis ambigua ("este sistema", "esta página", "esto") →
     # asumir rag_bot: el visitante está en rag.gaxoblanco.com y habla de lo que ve.
-    # Con historial y sin proyecto claro → pedir clarificación via prompt.
     if not proyecto and not _historial:
         _DEIXIS = ["este sistema", "esta página", "esta pagina", "este proyecto",
                    "esto", "acá", "aca", "aquí", "aqui", "esta herramienta",
@@ -448,7 +421,6 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
     # ChromaDB — contexto de referencia
     # Si hay proyecto activo, buscar chunks de OTROS proyectos para que el LLM
     # tenga material para pivotear si el proyecto activo está agotado temáticamente.
-    # Si no hay proyecto activo, la búsqueda ya cubrió el contexto general.
     if proyecto:
         ctx_ref_chroma = _contexto_chromadb_otros_proyectos(pregunta, proyecto)
         if ctx_ref_chroma:
@@ -480,6 +452,19 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
 
 # ── Función principal ─────────────────────────────────────────────────────────
 
+# Contexto de fallback para cuando ChromaDB no devuelve chunks relevantes.
+# El LLM recibe este texto para poder pivotear o derivar al contacto
+# sin romper el personaje ni cortar la conversación.
+_CONTEXTO_FALLBACK = """
+Perfil general: Soy Gastón Blanco, desarrollador Fullstack especializado en ML/AI.
+Trabajo principalmente con Python, JavaScript y TypeScript.
+Tengo proyectos en producción que incluyen sistemas de IA conversacional,
+integración con APIs externas y automatización de procesos.
+Si el visitante pregunta algo que no está cubierto por el contexto disponible,
+es correcto ofrecer una ruta alternativa: contar sobre otro proyecto o área,
+o invitar a agendar una conversación por WhatsApp para profundizar.
+"""
+
 def responder(pregunta: str, include_contexts: bool = False, include_trace: bool = False) -> dict:
     """
     Pipeline RAG completo con memoria conversacional.
@@ -503,23 +488,21 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
 
     # Trace — captura los pasos del pipeline para el dashboard
     _trace: dict = {
-        "intent":            "—",
-        "fuentes_activadas": [],
-        "guardia_entrada":   True,
+        "intent":             "—",
+        "fuentes_activadas":  [],
+        "guardia_entrada":    True,
         "guardia_relevancia": True,
-        "guardia_salida":    True,
-        "chunks_count":      0,
-        "chunks_por_fuente": {},
-        "proyecto_activo":   None,
-        "historial_turnos":  len(_historial),
-        "bloqueado_en":      None,
+        "guardia_salida":     True,
+        "chunks_count":       0,
+        "chunks_por_fuente":  {},
+        "proyecto_activo":    None,
+        "historial_turnos":   len(_historial),
+        "bloqueado_en":       None,
     }
 
     # 1. Detectar saludo — limpiar historial y responder directo sin LLM
-    # Saludos cortos ("hi", "hey") se chequean con \b para evitar substring match.
-    # Ejemplo: "hi" matchea "hiciste" sin el límite de palabra.
     _SALUDOS_EXACT = ["hola", "buenas", "hello", "buen día", "buenas tardes", "buenas noches"]
-    _SALUDOS_WORD  = ["hi", "hey"]  # requieren límite de palabra
+    _SALUDOS_WORD  = ["hi", "hey"]
     import re as _re
     _texto_lower = pregunta.lower()
     es_saludo = (
@@ -543,10 +526,10 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
 
     # 2. Guardia de entrada
     if not guardia_entrada(pregunta):
-        _trace["guardia_entrada"]  = False
-        _trace["bloqueado_en"]     = "guardia_entrada"
+        _trace["guardia_entrada"] = False
+        _trace["bloqueado_en"]    = "guardia_entrada"
         msg = _respuesta_bloqueado()
-        # Injections NO se guardan en historial
+        _guardar_bloqueo(pregunta, msg)
         return {
             "answer" : msg,
             "sources": [],
@@ -555,9 +538,7 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         }
 
     # 2b. Guardia de relevancia — off-topic sin keywords de perfil
-    # Si hay historial activo (proyecto_activo o interacciones previas),
-    # la pregunta se asume relevante — el contexto conversacional establece
-    # que estamos hablando del perfil. Solo bloqueamos si no hay historial.
+    # Solo se activa si no hay historial — con historial la conversación ya está encuadrada.
     hay_historial = len(_historial) > 0
     if not hay_historial and not guardia_relevancia(pregunta):
         _trace["guardia_relevancia"] = False
@@ -571,15 +552,12 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             **({"trace": _trace} if include_trace else {}),
         }
 
-    # 2. Detectar intent del visitante — recruiter, cliente o neutro
+    # 3. Detectar intent del visitante — recruiter, cliente o neutro
     intent_visitante = detectar_intent_visitante(pregunta)
     cta_bloque       = _obtener_cta(intent_visitante)
     _trace["intent"] = intent_visitante
 
-    # 2b. Preguntas de contacto puro — responder directo sin pasar por LLM
-    #     "necesito un bot", "podés ayudarme?", "estás disponible?" son intenciones
-    #     de contacto, no preguntas de información. Sin contexto RAG el modelo
-    #     genera respuestas genéricas que la guardia de salida rechaza.
+    # 3b. Preguntas de contacto puro — responder directo sin pasar por LLM
     _CONTACTO_DIRECTO = [
         "podés ayudarme", "podes ayudarme", "can you help",
         "necesito ayuda", "quiero contactarte", "cómo te contacto",
@@ -597,31 +575,27 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     ]
     texto_lower = pregunta.lower()
     if any(kw in texto_lower for kw in _CONTACTO_DIRECTO):
-        respuesta_contacto = (
-            "Claro. "
-            + cta_bloque
-        )
+        respuesta_contacto = "Claro. " + cta_bloque
         return {
             "answer" : respuesta_contacto,
             "sources": [],
             "blocked": False,
         }
 
-    # 3. Router — decidir fuentes
+    # 4. Router — decidir fuentes
     fuentes = clasificar_fuentes(pregunta)
 
-    # 3b. Construir contexto desde todas las fuentes activas
+    # 5. Construir contexto desde todas las fuentes activas
     ctx_proyecto, ctx_referencia, fuentes_usadas, chunks_raw = _construir_contexto(pregunta, fuentes)
     _trace["fuentes_activadas"] = fuentes_usadas
-    _trace["chunks_count"] = len(chunks_raw)
-    _trace["proyecto_activo"] = _proyecto_activo()
-    # Contar chunks por fuente desde el vectorstore
+    _trace["chunks_count"]      = len(chunks_raw)
+    _trace["proyecto_activo"]   = _proyecto_activo()
+
+    # Contar chunks por fuente para el trace del dashboard
     if chunks_raw:
-        import app.rag_chain as _rc
-        vs = _get_vectorstore()
-        # Buscar los metadatos de los chunks recuperados
         fuentes_count: dict = {}
         try:
+            vs = _get_vectorstore()
             for doc in vs.max_marginal_relevance_search(pregunta, k=8, fetch_k=30, lambda_mult=0.6):
                 f = doc.metadata.get("fuente", "desconocida")
                 fuentes_count[f] = fuentes_count.get(f, 0) + 1
@@ -629,21 +603,23 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             pass
         _trace["chunks_por_fuente"] = fuentes_count
 
+    # FIX: sin contexto útil de ChromaDB, no cortar la conversación.
+    # En lugar de retornar un mensaje seco, se inyecta un contexto de fallback
+    # para que el LLM pueda pivotear a otro tema o invitar al meet.
+    # Esto mantiene al usuario en la conversación en vez de cerrarla abruptamente.
     if not ctx_proyecto and not ctx_referencia:
-        return {
-            "answer" : "No tengo información sobre eso en mi contexto.",
-            "sources": [],
-            "blocked": False,
-        }
+        print("[rag_chain] Sin contexto de ChromaDB — usando fallback para no cortar conversación")
+        ctx_proyecto    = _CONTEXTO_FALLBACK
+        ctx_referencia  = ""
 
-    # 4. Preparar historial conversacional
+    # 6. Preparar historial conversacional
     historial_texto  = _formatear_historial()
     historial_bloque = (
         f"Historial de la conversación:\n{historial_texto}\n\n"
         if historial_texto else ""
     )
 
-    # 5. Generar respuesta con el LLM
+    # 7. Generar respuesta con el LLM
     llm   = _get_llm()
     chain = PROMPT_TEMPLATE | llm | StrOutputParser()
 
@@ -659,7 +635,6 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         error_str = str(e)
         print(f"[rag_chain] Error en LLM: {e}")
 
-        # 402 — créditos agotados en HuggingFace Inference API
         if "402" in error_str or "Payment Required" in error_str or "depleted" in error_str.lower():
             print("[rag_chain] Créditos HuggingFace agotados — mensaje al usuario")
             return {
@@ -671,7 +646,6 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 "blocked": False,
             }
 
-        # 429 — rate limit superado
         if "429" in error_str or "Too Many Requests" in error_str or "rate limit" in error_str.lower():
             print("[rag_chain] Rate limit LLM — mensaje al usuario")
             return {
@@ -683,7 +657,6 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 "blocked": False,
             }
 
-        # Timeout u otro error de conexión
         if "timeout" in error_str.lower() or "connection" in error_str.lower():
             print("[rag_chain] Timeout LLM — mensaje al usuario")
             return {
@@ -695,7 +668,6 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 "blocked": False,
             }
 
-        # Error genérico — no revelar detalles internos
         return {
             "answer" : (
                 "Hubo un problema al procesar tu pregunta. "
@@ -705,14 +677,13 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             "blocked": False,
         }
 
-    # 6. Guardia de salida
-    # Si guardia_salida (keywords) no aprueba:
-    #   - Respuesta ≤3 palabras → bloquear directo
-    #   - Respuesta larga → consultar al juez LLM (segunda llamada)
-    #     Juez dice NO → redirigir con sufijo
-    #     Juez dice SI o falla → dejar pasar
+    # 8. Guardia de salida
+    # Sin historial: exige keywords del perfil en la respuesta.
+    # Con historial: solo bloquea respuestas muy cortas sin keywords —
+    # el contexto conversacional garantiza que estamos hablando del perfil.
     if not guardia_salida(respuesta):
-        if len(respuesta.strip().split()) <= 3:
+        hay_historial_activo = len(_historial) > 0
+        if not hay_historial_activo:
             _trace["guardia_salida"] = False
             _trace["bloqueado_en"]   = "guardia_salida"
             return {
@@ -721,13 +692,40 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 "blocked": True,
                 **({"trace": _trace} if include_trace else {}),
             }
-        if not _juez_relevancia(pregunta, respuesta):
+        # Con historial — solo bloquear si la respuesta es muy corta (≤5 palabras)
+        if len(respuesta.strip().split()) <= 5:
             _trace["guardia_salida"] = False
-            _trace["bloqueado_en"]   = "guardia_salida_juez"
-            respuesta = respuesta.rstrip() + " Lo que sí puedo contarte es sobre mis proyectos, stack o experiencia. ¿Por dónde arrancamos?"
+            _trace["bloqueado_en"]   = "guardia_salida"
+            return {
+                "answer" : RESPUESTA_FUERA_DE_FOCO,
+                "sources": [],
+                "blocked": True,
+                **({"trace": _trace} if include_trace else {}),
+            }
+        # Respuesta larga sin keywords pero con historial — dejar pasar
 
-    # 7. Guardar en historial — proyecto_activo detectado en la respuesta
-    proyecto_detectado = detectar_proyecto(respuesta) or detectar_proyecto(pregunta)
+    # 9. Guardar en historial — proyecto_activo detectado en la respuesta
+    proyecto_en_pregunta  = detectar_proyecto(pregunta)
+    proyecto_en_respuesta = detectar_proyecto(respuesta)
+
+    if proyecto_en_pregunta:
+        proyecto_detectado = proyecto_en_pregunta
+    elif proyecto_en_respuesta:
+        nombre_proyecto = proyecto_en_respuesta.replace("_", " ").lower()
+        alias = {
+            "whatsapp_booking_bot": ["viner", "whatsapp", "booking bot"],
+            "that_day_london":      ["that day", "london"],
+            "job_agent":            ["job agent", "job_agent"],
+            "rag_bot":              ["rag bot", "rag_bot"],
+        }
+        nombres_validos = alias.get(proyecto_en_respuesta, [nombre_proyecto])
+        if any(n in respuesta.lower() for n in nombres_validos):
+            proyecto_detectado = proyecto_en_respuesta
+        else:
+            proyecto_detectado = None
+    else:
+        proyecto_detectado = None
+
     _historial.append({
         "pregunta"       : pregunta,
         "respuesta"      : respuesta,
