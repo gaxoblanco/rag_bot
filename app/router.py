@@ -274,6 +274,7 @@ _PROYECTOS_KEYWORDS = {
     "register_sponsor"     : ["register", "sponsor", "visa", "holanda", "neerlandés", "linkedin", "patrocinador"],
     "flextech"             : ["flextech", "freelance", "landing"],
     "interpretabilidad_ia" : ["interpretabilidad", "interpretability", "cnn", "deepdream", "neural", "activación"],
+    "job_agent"            : ["job_agent", "job agent", "agente laboral", "matching laboral", "langgraph", "carta de motivación", "scoring", "ofertas de trabajo", "buscar trabajo con ia", "agente de cv", "agente de matching", "agente que", "proyecto agente", "sistema agente"],
     "rag_bot"              : ["rag bot", "rag_bot", "ragas", "chromadb", "nomic", "playground", "knowledge base", "rag.gaxoblanco"],
 }
 
@@ -335,7 +336,7 @@ _RESPUESTA_VALIDA_KEYWORDS = [
     # Proyectos y trabajo
     "proyecto", "project", "bot", "sistema", "system",
     "modelo", "model", "entrenamiento", "training",
-    "booking", "lineup", "lollapalooza", "interpretabilidad", "viner",
+    "booking", "lineup", "lollapalooza", "interpretabilidad", "viner", "job_agent", "langgraph", "agente",
     "noviembre", "noviembre 2025", "producción desde", "lanzado en",
     # Experiencia y perfil
     "trabajo", "work", "experiencia", "experience",
@@ -369,11 +370,7 @@ _BUENOS_MODALES = [
 def guardia_salida(respuesta: str) -> bool:
     """
     Retorna True si la respuesta es válida — dejar pasar.
-    Retorna False si no tiene keywords del perfil — activa el juez LLM en rag_chain.
-
-    El juez LLM (segunda llamada) decide si la respuesta larga sin keywords
-    es válida o debe redirigirse. La lista de keywords es el filtro rápido;
-    el juez es el filtro fino para casos ambiguos.
+    Retorna False si la respuesta no tiene relación con Gastón — bloquear.
 
     Casos que siempre dejan pasar:
         - Respuestas de buenos modales o saludos (hasta 30 palabras)
@@ -381,20 +378,20 @@ def guardia_salida(respuesta: str) -> bool:
     """
     texto = respuesta.lower().strip()
 
-    # Buenos modales — siempre dejar pasar
+    # Respuestas de buenos modales — límite ampliado a 30 palabras
+    # porque el modelo puede responder "Hola, soy Gastón. ¿En qué te puedo ayudar?"
     if len(texto.split()) <= 30:
         for saludo in _BUENOS_MODALES:
             if saludo in texto:
                 print("[guardia_salida] Buenos modales detectados — dejando pasar")
                 return True
 
-    # Keyword del perfil → pasar
+    # Verificar al menos una keyword válida
     for keyword in _RESPUESTA_VALIDA_KEYWORDS:
         if keyword in texto:
             return True
 
-    # Sin keywords → activar juez en rag_chain
-    print("[guardia_salida] Sin keywords — activando juez")
+    print("[guardia_salida] Respuesta fuera de foco — bloqueando")
     return False
 
 
