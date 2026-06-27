@@ -1,4 +1,5 @@
 # gaston_rag — docker-compose.yml
+# Embeddings: HuggingFace local (sentence-transformers) — sin Ollama
 # Comandos desde la raíz:
 #   Subir:   docker compose -f docker/docker-compose.yml up -d
 #   Bajar:   docker compose -f docker/docker-compose.yml down
@@ -25,66 +26,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # ─────────────────────────────────────────
-  # Ollama — embeddings locales
-  # Solo corre nomic-embed-text para ChromaDB.
-  # El LLM corre en HuggingFace Inference API (ver .env MODEL_PROVIDER).
-  #
-  # GPU: si hay GPU disponible Docker la usa automáticamente.
-  # Sin GPU: el bloque deploy se ignora y Ollama cae a CPU.
-  # ─────────────────────────────────────────
-  ollama:
-    image: ollama/ollama:0.6.8
-    container_name: gaston-rag-ollama
-    restart: always
-    expose:
-      - "11434"
-    volumes:
-      - ollama_models:/root/.ollama
-    networks:
-      - gaston-rag-network
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 15s
-      timeout: 10s
-      retries: 10
-    # deploy.resources omitido en producción — VPS sin GPU
-    # Para desarrollo local con GPU, descomentar:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices:
-    #         - driver: nvidia
-    #           count: all
-    #           capabilities: [gpu]
 
-  # ─────────────────────────────────────────
-  # Ollama setup — descarga modelos al primer arranque
-  # Persisten en el volumen ollama_models — no se re-descargan.
-  #
-  # Modelos:
-  #   nomic-embed-text — embeddings para ChromaDB (siempre)
-  #   llama3.1:8b      — LLM local opcional (MODEL_PROVIDER=ollama)
-  # ─────────────────────────────────────────
-  ollama-setup:
-    image: ollama/ollama:0.6.8
-    container_name: gaston-rag-ollama-setup
-    restart: "no"
-    entrypoint: >
-      sh -c "
-        until ollama list > /dev/null 2>&1; do
-          echo 'Esperando Ollama...' && sleep 3;
-        done &&
-        ollama pull nomic-embed-text &&
-        echo 'Modelos listos'
-      "
-    environment:
-      - OLLAMA_HOST=http://ollama:11434
-    depends_on:
-      ollama:
-        condition: service_healthy
-    networks:
-      - gaston-rag-network
 
   # ─────────────────────────────────────────
   # API — FastAPI + LangChain
@@ -103,8 +45,6 @@ services:
     environment:
       - CHROMA_HOST=chroma
       - CHROMA_PORT=8000
-      - OLLAMA_HOST=ollama
-      - OLLAMA_PORT=11434
     volumes:
       - ../app:/app/app
       - ../scripts:/app/scripts
@@ -115,14 +55,11 @@ services:
     depends_on:
       chroma:
         condition: service_healthy
-      ollama-setup:
-        condition: service_completed_successfully
     networks:
       - gaston-rag-network
 
 volumes:
   chroma_data:
-  ollama_models:
 
 networks:
   gaston-rag-network:
