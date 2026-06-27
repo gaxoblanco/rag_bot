@@ -16,7 +16,7 @@ load_dotenv(Path(__file__).parent.parent / ".env")
 # ── Ollama ────────────────────────────────────────────────────────────────────
 OLLAMA_HOST            = os.getenv("OLLAMA_HOST", "ollama")
 OLLAMA_PORT            = os.getenv("OLLAMA_PORT", "11434")
-OLLAMA_EMBEDDING_MODEL = os.getenv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text")
+EMBEDDING_MODEL        = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 MODEL_NAME             = os.getenv("MODEL_NAME", "phi3:mini")
 
 OLLAMA_BASE_URL        = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}"
