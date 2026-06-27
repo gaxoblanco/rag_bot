@@ -18,7 +18,7 @@ import argparse
 from pathlib import Path
 
 import chromadb
-from langchain_ollama import OllamaEmbeddings
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from dotenv import load_dotenv
 
@@ -34,11 +34,8 @@ CHROMA_HOST       = os.getenv("CHROMA_HOST", "localhost")
 CHROMA_PORT       = int(os.getenv("CHROMA_PORT", "8000"))
 CHROMA_COLLECTION = "gaston_rag"
 
-# Lo usamos para conversión de texto a vectores.
-# Asegúrate de tener un modelo de embedding compatible en Ollama, como "nomic-embed-text".
-OLLAMA_HOST            = os.getenv("OLLAMA_HOST", "localhost")
-OLLAMA_PORT            = os.getenv("OLLAMA_PORT", "11434")
-OLLAMA_EMBEDDING_MODEL = os.getenv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text")
+# Modelo de embeddings — HuggingFace (local, sin Ollama)
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
 CHUNK_SIZE    = 500
 CHUNK_OVERLAP = 50
@@ -161,7 +158,7 @@ def procesar_archivo(path: Path) -> list[dict]:
 def ingestar_archivo(
     path       : Path,
     collection : chromadb.Collection,
-    embeddings : OllamaEmbeddings,
+    embeddings : HuggingFaceEmbeddings,
 ) -> None:
     nombre = path.stem
     borrar_chunks_de_archivo(collection, nombre)
@@ -188,7 +185,7 @@ def ingestar_archivo(
 # ── Verificación ──────────────────────────────────────────────────────────────
 # Para probar que todo funciona, hacemos una query de ejemplo y mostramos los resultados.
 
-def verificar_query(collection: chromadb.Collection, embeddings: OllamaEmbeddings) -> None:
+def verificar_query(collection: chromadb.Collection, embeddings: HuggingFaceEmbeddings) -> None:
     print("\n[test] Verificando con query de prueba...")
     query   = "¿qué proyectos tiene Gastón en producción?"
     vector  = embeddings.embed_query(query)
@@ -219,10 +216,9 @@ def main():
     client     = conectar_chroma()
     collection = obtener_coleccion(client, reset=args.reset)
 
-    print(f"\n[ollama] Cargando embeddings: {OLLAMA_EMBEDDING_MODEL}")
-    embeddings = OllamaEmbeddings(
-        model    = OLLAMA_EMBEDDING_MODEL,
-        base_url = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}",
+    print(f"\n[embeddings] Cargando modelo: {EMBEDDING_MODEL}")
+    embeddings = HuggingFaceEmbeddings(
+        model_name = EMBEDDING_MODEL,
     )
 
     estado_guardado = {} if args.reset else cargar_estado()
