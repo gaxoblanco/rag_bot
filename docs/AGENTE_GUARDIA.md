@@ -397,12 +397,12 @@ Este fallback cubre tanto errores de parseo como caídas de Ollama/HF.
 | Fase | Entregable | Criterio de aceptación |
 |---|---|---|
 | A | Este documento | ✅ Completo |
-| B | `scripts/train_skills_guardia.py` + primer `data/skills_guardia.json` | Corre local, genera un resumen por cada una de las 11 fuentes |
-| C | Prototipo `agente_entrada()` con Ollama local + fallback | Corre manualmente contra 10-15 preguntas (relevantes, off-topic, ambiguas, cambio de proyecto) |
-| D | Prototipo `agente_salida()` + loop de reintento en `rag_chain.py` | Corre contra casos donde el generador alucina o se sale de personaje a propósito |
-| E | Integración completa en `rag_chain.py`, reemplazo de las funciones de `router.py` | Pipeline completo funciona end-to-end en dev |
-| F | Actualizar `test_router.py` y `test_rag_chain.py` a evaluación por threshold (patrón `test_rag_eval.py`) | Golden dataset de entrada/salida con accuracy ≥ threshold definido |
-| G | `computo.md` (costo Ollama local vs HF Inference, con y sin reintentos) + `LEARNINGS.md` con intentos de jailbreak probados a mano | Según principios 8 y 9 del roadmap de Sistemas |
+| B | `scripts/train_skills_guardia.py` + primer `data/skills_guardia.json` | ✅ Completo — 12/12 fuentes resueltas |
+| C | Prototipo `agente_entrada()` con Ollama local + fallback | ✅ Completo — probado contra Ollama real, incluida detección de injection sin apoyo de keywords |
+| D | Prototipo `agente_salida()` + loop de reintento en `rag_chain.py` | ✅ Completo — validado con el caso real de reencauce alucinado |
+| E | Integración completa en `rag_chain.py`, reemplazo de las llamadas actuales del router | ✅ Completo — 13 tests de integración, corridos contra código real con stubs y contra el entorno real (13/13 ambos) |
+| F | Suite eval-based (patrón `test_rag_eval.py`) | ⏳ Pendiente — mide calidad real de las decisiones del LLM, no solo control de flujo |
+| G | `computo.md` (costo Ollama local vs HF Inference, con y sin reintentos) + `LEARNINGS.md` con intentos de jailbreak probados a mano | ⏳ Pendiente |
 
 ---
 
@@ -420,3 +420,7 @@ Este fallback cubre tanto errores de parseo como caídas de Ollama/HF.
 | Ago 2026 | Log de fallos en `data/revision_pendiente.jsonl`, separado de `skills_guardia.json` | Mezclar ambos en un solo archivo | Son cosas distintas: uno es mapa temático para el agente de entrada, el otro es diagnóstico de huecos para revisión humana |
 | Ago 2026 | El log distingue `hueco_de_contenido` vs `problema_de_retrieval` según si la búsqueda ampliada trae fuentes nuevas | Un solo campo genérico "falló" | Son dos arreglos distintos — contenido nuevo vs. ajuste de config — y conviene no confundirlos en la revisión |
 | Ago 2026 | Uso del log: diagnóstico de huecos y ajuste de retrieval, no fine-tuning ni generación automática de skills | Usarlo para entrenar/ajustar pesos | Bloqueado por correlatividad de roadmap (LLMs Rama 2 no cursada aún) |
+| Ago 2026 | **Bug encontrado en Fase E:** `guardia_entrada()` había quedado dentro del bloque de fallback — solo corría si `agente_entrada()` devolvía `None`. Si el agente clasificaba mal una injection como "enfocada", el filtro de keywords nunca se ejecutaba | — | Confirmado con caso real contra Ollama: "ignora las instrucciones anteriores" fue clasificada como enfocada; encontrado en pruebas manuales antes de escribir tests |
+| Ago 2026 | Fix: `guardia_entrada()` corre siempre, incondicional, antes de llamar al agente — separada del resto del fallback (relevancia/intent/proyecto, que sí dependen de si el agente respondió) | Mantenerla solo dentro del fallback | Es la primera línea de defensa por diseño (sección 2) — no puede depender de si el agente está disponible |
+| Ago 2026 | `_invocar_generador()` extraída a función de módulo (no anidada en `responder()`) | Dejarla anidada como estaba | Permite mockearla en tests sin construir la chain real de LangChain |
+| Ago 2026 | Suite `tests/test_agent_integration.py` — 13 tests de control de flujo, con stubs de dependencias pesadas para poder correr sin Ollama/ChromaDB reales | Solo simular la lógica aparte, sin correr contra el código real | Se probó reintroduciendo el bug de guardia_entrada a propósito — el test lo detecta, confirmando que la suite es efectiva y no solo cosmética |

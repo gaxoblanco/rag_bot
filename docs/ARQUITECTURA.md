@@ -108,6 +108,12 @@ data/
 └── eval_results.json    — Resultados cacheados de la última evaluación RAGAS.
                            Generado por test_rag_eval.py, leído por el dashboard.
                            No requiere RAGAS instalado en producción.
+
+app/
+└── agents/
+    ├── __init__.py
+    ├── common.py      ← funciones compartidas (entrada y salida las van a necesitar)
+    └── entry.py    ← Fase C — el agente de entrada
 ```
 
 **La regla de dependencias:** `main` llama a `rag_chain`, `rag_chain` llama a `router`.
