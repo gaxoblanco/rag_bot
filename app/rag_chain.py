@@ -621,6 +621,7 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         "guardia_salida":     True,
         "agente_entrada_usado": False,
         "reintentos_salida":  0,
+        "reintentos_reencauce": 0,
         "revision_pendiente": False,
         "motivo_bloqueo":     None,
         "chunks_count":       0,
@@ -732,8 +733,39 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     # del propio parche viejo que se supone tiene que reemplazar.
     historial_para_agente = [h for h in _historial if not h.get("bloqueado")]
 
+    # 2a3. "Contame sobre vos" / "quién sos" — shortcut determinista, ANTES
+    # del agente. Bug real encontrado en producción, 3 veces seguidas: es
+    # la pregunta más básica de todo el sistema, pero el mapa temático
+    # (skills_guardia.json) no la representa bien — el vocabulario_natural
+    # de 'experiencia_y_perfil' son datos puntuales (tecnologías, historial
+    # laboral), no la frase genérica de "preséntate". En vez de seguir
+    # puliendo el prompt para algo tan crítico y común, se saca del juicio
+    # del LLM directamente — mismo criterio que _CONTACTO_DIRECTO.
+    _SOBRE_MI_DIRECTO = [
+        "contame sobre vos", "contame de vos", "contame sobre gaston",
+        "contame sobre gastón", "contame de gaston", "contame de gastón",
+        "quien sos", "quién sos", "quien eres", "quién eres",
+        "quien es gaston", "quién es gastón", "quien es gaston blanco",
+        "quién es gastón blanco", "hablame de vos", "hablame de gaston",
+        "hablame de gastón", "cuéntame de ti", "cuentame de ti",
+        "cuéntame sobre ti", "cuentame sobre ti",
+        "tell me about yourself", "who are you", "who is gaston",
+        "de que trabaja", "de qué trabaja", "en que trabaja", "en qué trabaja",
+        "a que se dedica", "a qué se dedica", "que hace gaston", "qué hace gastón",
+        "cual es tu trabajo", "cuál es tu trabajo", "que trabajo tenes",
+        "qué trabajo tenés", "what do you do", "what does gaston do",
+    ]
+    via_shortcut_sobre_mi = any(kw in texto_lower for kw in _SOBRE_MI_DIRECTO)
+
     resultado_agente = None
-    if _skills is not None:
+    if via_shortcut_sobre_mi:
+        print("[rag_chain] Shortcut 'sobre mí' — bypass del agente de entrada")
+        resultado_agente = {
+            "estado":          "enfocada",
+            "proyecto_activo": "experiencia_y_perfil",
+            "intent":          "neutro",
+        }
+    elif _skills is not None:
         try:
             resultado_agente = agente_entrada(
                 pregunta, historial_para_agente, proyecto_activo_previo, skills=_skills
@@ -742,24 +774,64 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             print(f"[rag_chain] agente_entrada falló inesperadamente: {e}")
             resultado_agente = None
 
-    if resultado_agente is not None:
+    if resultado_agente is not None and not via_shortcut_sobre_mi:
         _trace["agente_entrada_usado"] = True
 
     if resultado_agente is not None and resultado_agente["estado"] == "reencauzada":
         # El agente detectó un desvío (off-topic, o injection que se le
         # escapó a la guardia de ruido) y generó él mismo la respuesta de
-        # reencauce, en personaje. Antes de devolverla, pasa por UNA
-        # validación de agente_salida — sin retry, el retry de 3 intentos
-        # es solo para la respuesta del generador (paso 8).
+        # reencauce, en personaje. Antes de devolverla, pasa por agente_salida
+        # — y si rechaza, le damos al agente hasta 2 intentos con feedback
+        # para regenerar, en vez de caer directo al mensaje fijo. Mismo
+        # espíritu que el loop de reintento del generador (paso 8), pero
+        # más corto (2 en vez de 3) — encontrado con un caso real: el
+        # agente convergía en una frase genérica y sin la posibilidad de
+        # corregirse, el visitante siempre veía el mensaje de error viejo
+        # en vez de un reencauce real.
+        MAX_INTENTOS_REENCAUCE = 2
         respuesta_reencauce = resultado_agente["respuesta"]
-        validacion = None
-        try:
-            validacion = agente_salida(respuesta_reencauce, _texto_temas_skills(), pregunta, tipo="reencauce")
-        except Exception as e:
-            print(f"[rag_chain] agente_salida falló validando el reencauce: {e}")
+        motivo_anterior      = ""
+        validado              = False
+        validador_disponible  = True
 
-        if validacion is not None and validacion.get("valida"):
-            _trace["bloqueado_en"] = "agente_entrada"
+        for intento_reencauce in range(1, MAX_INTENTOS_REENCAUCE + 1):
+            validacion = None
+            try:
+                validacion = agente_salida(respuesta_reencauce, _texto_temas_skills(), pregunta, tipo="reencauce")
+            except Exception as e:
+                print(f"[rag_chain] agente_salida falló validando el reencauce: {e}")
+
+            if validacion is None:
+                validador_disponible = False
+                break
+
+            if validacion.get("valida"):
+                validado = True
+                break
+
+            motivo_anterior = validacion.get("motivo", "")
+            print(f"[rag_chain] Reencauce rechazado (intento {intento_reencauce}/{MAX_INTENTOS_REENCAUCE}): {motivo_anterior}")
+
+            if intento_reencauce < MAX_INTENTOS_REENCAUCE:
+                try:
+                    reintento = agente_entrada(
+                        pregunta, historial_para_agente, proyecto_activo_previo,
+                        skills=_skills, feedback_reencauce=motivo_anterior,
+                    )
+                except Exception as e:
+                    print(f"[rag_chain] Reintento de reencauce falló: {e}")
+                    break
+                if reintento is not None and reintento["estado"] == "reencauzada":
+                    respuesta_reencauce = reintento["respuesta"]
+                else:
+                    # El reintento cambió de opinión (¿ahora es 'enfocada'?)
+                    # o falló — no tiene sentido seguir insistiendo con el
+                    # loop de reencauce en ese caso.
+                    break
+
+        if validado:
+            _trace["bloqueado_en"]      = "agente_entrada"
+            _trace["reintentos_reencauce"] = intento_reencauce - 1
             _guardar_bloqueo(pregunta, respuesta_reencauce)
             return {
                 "answer" : respuesta_reencauce,
@@ -769,12 +841,12 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 **({"trace": _trace} if include_trace else {}),
             }
 
-        # El reencauce no validó (o el validador no está disponible) —
+        # Se agotaron los intentos (o el validador no está disponible) —
         # cae al mensaje fijo rotativo, nunca se manda un texto sin revisar.
-        motivo = validacion.get("motivo") if validacion else "agente_salida no disponible"
-        print(f"[rag_chain] Reencauce del agente no validado ({motivo}) — usando mensaje fijo de fallback")
+        motivo_final = motivo_anterior if validador_disponible else "agente_salida no disponible"
+        print(f"[rag_chain] Reencauce del agente no validado ({motivo_final}) — usando mensaje fijo de fallback")
         _trace["bloqueado_en"]   = "agente_salida_reencauce"
-        _trace["motivo_bloqueo"] = motivo
+        _trace["motivo_bloqueo"] = motivo_final
         _trace["reencauce_descartado"] = respuesta_reencauce  # para QA — ver qué generó el agente aunque no se haya enviado
         msg = _respuesta_bloqueado()
         _guardar_bloqueo(pregunta, msg)
