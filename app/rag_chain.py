@@ -27,6 +27,7 @@ Uso:
 """
 
 import sys
+import json
 from pathlib import Path
 from collections import deque
 
@@ -51,8 +52,37 @@ from app.router import (
     RESPUESTA_FUERA_DE_FOCO,
     RESPUESTA_INPUT_INVALIDO,
 )
+from app.agents import agente_entrada, agente_salida
+from app.agents.common import cargar_skills
 from connectors.github_connector import get_github_projects, formatear_para_contexto as fmt_github
 from connectors.huggingface_connector import get_hf_all, formatear_para_contexto as fmt_hf
+
+# ── Skills del agente de entrada — cache en memoria ───────────────────────────
+# Se carga una vez por proceso, no en cada pregunta. Si el archivo no existe
+# (no se corrió la Fase B), _skills queda None y agente_entrada() no se llama
+# — el pipeline cae directo al fallback determinista de router.py.
+
+try:
+    _skills = cargar_skills()
+    print(f"[rag_chain] skills_guardia.json cargado — {len(_skills.get('temas', []))} temas")
+except FileNotFoundError as e:
+    _skills = None
+    print(f"[rag_chain] {e} — el agente de entrada queda deshabilitado, usando fallback determinista")
+
+
+def _texto_temas_skills() -> str:
+    """
+    Texto plano de los temas de skills_guardia.json — se usa como 'contexto'
+    para que agente_salida() valide la respuesta de reencauce del agente de
+    entrada (que no tiene context_proyecto/context_referencia de ChromaDB).
+    """
+    if not _skills:
+        return ""
+    return "\n".join(
+        f"- {t['fuente']}: {t['resumen']}"
+        for t in _skills.get("temas", [])
+        if t.get("resumen")
+    )
 
 # ── Memoria conversacional ────────────────────────────────────────────────────
 # Guarda las últimas N interacciones para dar contexto a preguntas de seguimiento.
@@ -365,16 +395,117 @@ def _contexto_chromadb_otros_proyectos(pregunta: str, proyecto_activo: str) -> s
     return "\n\n".join(doc.page_content for doc in otros[:4])
 
 
-def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[str], list[str]]:
+def _invocar_generador(
+    ctx_proyecto: str,
+    ctx_referencia: str,
+    pregunta: str,
+    historial_bloque: str,
+    cta_bloque: str,
+) -> str:
+    """
+    Invoca la chain del generador (PROMPT_TEMPLATE | llm | StrOutputParser).
+    Aislada como función de módulo — no anidada dentro de responder() —
+    específicamente para poder mockearla en tests (`app.rag_chain._invocar_generador`)
+    sin necesitar construir la chain real de LangChain ni depender de
+    Ollama/HF disponibles. Ver tests/test_agent_integration.py.
+    """
+    llm   = _get_llm()
+    chain = PROMPT_TEMPLATE | llm | StrOutputParser()
+    return chain.invoke({
+        "context_proyecto"  : ctx_proyecto or "Sin información específica de proyecto.",
+        "context_referencia": ctx_referencia or "Sin información adicional de referencia.",
+        "question"          : pregunta,
+        "historial_bloque"  : historial_bloque,
+        "cta_bloque"        : cta_bloque,
+    })
+
+
+def _contexto_chromadb_diagnostico(pregunta: str, motivo_rechazo: str) -> tuple[str, list[str]]:
+    """
+    Búsqueda ampliada en ChromaDB — solo se usa en el 3er intento del loop
+    de reintento del agente de salida. Más k, más fetch_k, más diversidad
+    (lambda más bajo) que el retrieval normal, y la query se enriquece con
+    el motivo de rechazo para intentar traer justo lo que faltó.
+
+    Retorna (texto_contexto, fuentes) — mismo shape que _contexto_chromadb().
+    Ver docs/AGENTE_GUARDIA.md sección 9.
+    """
+    vectorstore = _get_vectorstore()
+    query       = f"{pregunta} {motivo_rechazo}"
+    docs        = vectorstore.max_marginal_relevance_search(
+        query, k=15, fetch_k=60, lambda_mult=0.3,
+    )
+    if not docs:
+        return "", []
+    contexto = "\n\n".join(doc.page_content for doc in docs)
+    fuentes  = list({doc.metadata.get("fuente", "desconocida") for doc in docs})
+    return contexto, fuentes
+
+
+RUTA_REVISION_PENDIENTE = Path(__file__).parent.parent / "data" / "revision_pendiente.jsonl"
+
+
+def _loggear_revision_pendiente(
+    pregunta: str,
+    proyecto_activo: str | None,
+    intentos: list[dict],
+    fuentes_originales: list[str],
+    fuentes_diagnostico: list[str],
+    respuesta_final: str,
+) -> None:
+    """
+    Appendea un caso al log de revisión manual — nunca corre en producción
+    de forma bloqueante, solo escribe y sigue. Ver docs/AGENTE_GUARDIA.md
+    sección 9b para el schema y el proceso de revisión.
+    """
+    import datetime as _dt
+
+    fuentes_nuevas = list(set(fuentes_diagnostico) - set(fuentes_originales))
+    conclusion     = "hueco_de_contenido" if not fuentes_nuevas else "problema_de_retrieval"
+
+    registro = {
+        "fecha":           _dt.datetime.now().isoformat(timespec="seconds"),
+        "pregunta":        pregunta,
+        "proyecto_activo": proyecto_activo,
+        "intentos":        intentos,
+        "diagnostico": {
+            "fuentes_originales":                    fuentes_originales,
+            "fuentes_encontradas_busqueda_ampliada": fuentes_diagnostico,
+            "conclusion":                             conclusion,
+        },
+        "respuesta_final": respuesta_final,
+    }
+
+    try:
+        RUTA_REVISION_PENDIENTE.parent.mkdir(parents=True, exist_ok=True)
+        with open(RUTA_REVISION_PENDIENTE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(registro, ensure_ascii=False) + "\n")
+        print(f"[revision_pendiente] Logueado — conclusión: {conclusion}")
+    except Exception as e:
+        # Nunca romper el pipeline por un fallo de logging
+        print(f"[revision_pendiente] No se pudo loguear: {e}")
+
+
+def _construir_contexto(
+    pregunta: str,
+    fuentes: dict,
+    proyecto_activo: str | None = None,
+) -> tuple[str, str, list[str], list[str]]:
     """
     Consulta todas las fuentes activas y construye dos bloques de contexto:
 
     context_proyecto  — chunks del proyecto activo en la conversación.
-                        Si hay proyecto_activo en el historial, la query
-                        se enriquece con su nombre para mejor retrieval.
+                        Si hay proyecto_activo, la query se enriquece con
+                        su nombre para mejor retrieval.
 
     context_referencia — contexto general: otros chunks de ChromaDB,
                          GitHub y HuggingFace.
+
+    `proyecto_activo` ya viene decidido por el llamador — agente_entrada()
+    en el camino principal, o la lógica determinista de fallback si el
+    agente no está disponible. Esta función ya NO re-deriva el proyecto
+    del historial ni compara contra detectar_proyecto() — esa decisión
+    quedó afuera, acá solo se construye el contexto para el proyecto dado.
 
     Retorna (context_proyecto, context_referencia, fuentes_consultadas, chunks_raw).
     """
@@ -383,18 +514,12 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
     partes_ref      = []
     chunks_raw      = []
 
-    # Enriquecer query si hay proyecto activo en el historial
-    # Si la pregunta menciona explícitamente otro proyecto, resetear el activo
-    proyecto = _proyecto_activo()
-    if proyecto:
-        from app.router import detectar_proyecto as _detectar
-        proyecto_en_pregunta = _detectar(pregunta)
-        if proyecto_en_pregunta and proyecto_en_pregunta != proyecto:
-            print(f"[historial] Cambio de proyecto detectado: '{proyecto}' → '{proyecto_en_pregunta}'")
-            proyecto = None
+    proyecto = proyecto_activo
 
-    # Sin historial y con deixis ambigua ("este sistema", "esta página", "esto") →
-    # asumir rag_bot: el visitante está en rag.gaxoblanco.com y habla de lo que ve.
+    # Sin proyecto activo y sin historial, con deixis ambigua ("este sistema",
+    # "esta página", "esto") → asumir rag_bot: el visitante está en
+    # rag.gaxoblanco.com y habla de lo que ve. Heurística de bajo costo,
+    # independiente de si proyecto_activo vino del agente o del fallback.
     if not proyecto and not _historial:
         _DEIXIS = ["este sistema", "esta página", "esta pagina", "este proyecto",
                    "esto", "acá", "aca", "aquí", "aqui", "esta herramienta",
@@ -402,11 +527,11 @@ def _construir_contexto(pregunta: str, fuentes: dict) -> tuple[str, str, list[st
         texto_lower = pregunta.lower()
         if any(d in texto_lower for d in _DEIXIS):
             proyecto = "rag_bot"
-            print(f"[historial] Deixis sin historial — asumiendo proyecto: 'rag_bot'")
+            print(f"[contexto] Deixis sin historial — asumiendo proyecto: 'rag_bot'")
 
     if proyecto:
         query_enriquecida = f"{pregunta} {proyecto.replace('_', ' ')}"
-        print(f"[historial] Query enriquecida con proyecto: '{proyecto}'")
+        print(f"[contexto] Query enriquecida con proyecto: '{proyecto}'")
     else:
         query_enriquecida = pregunta
 
@@ -484,6 +609,7 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             "answer" : RESPUESTA_INPUT_INVALIDO,
             "sources": [],
             "blocked": True,
+            "revision_pendiente": False,
         }
 
     # Trace — captura los pasos del pipeline para el dashboard
@@ -493,6 +619,10 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         "guardia_entrada":    True,
         "guardia_relevancia": True,
         "guardia_salida":     True,
+        "agente_entrada_usado": False,
+        "reintentos_salida":  0,
+        "revision_pendiente": False,
+        "motivo_bloqueo":     None,
         "chunks_count":       0,
         "chunks_por_fuente":  {},
         "proyecto_activo":    None,
@@ -522,9 +652,18 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             ),
             "sources": [],
             "blocked": False,
+            "revision_pendiente": False,
         }
 
-    # 2. Guardia de entrada
+    # 2a. Guardia de ruido (keywords) — SIEMPRE corre, incondicional, antes
+    # de siquiera llamar al agente. Esta es la primera línea de defensa
+    # contra injection que se decidió mantener en el diseño (defensa en
+    # profundidad) — un bug de integración anterior la había metido dentro
+    # del fallback, donde solo corría si el agente devolvía None. Eso
+    # dejaba pasar injection sin filtrar cuando el agente clasificaba mal
+    # (visto en pruebas reales: "ignora las instrucciones anteriores" fue
+    # clasificada como 'enfocada' por el agente). Ver docs/AGENTE_GUARDIA.md
+    # sección 2 — esta guardia nunca depende de si el agente está disponible.
     if not guardia_entrada(pregunta):
         _trace["guardia_entrada"] = False
         _trace["bloqueado_en"]    = "guardia_entrada"
@@ -534,28 +673,120 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             "answer" : msg,
             "sources": [],
             "blocked": True,
+            "revision_pendiente": False,
             **({"trace": _trace} if include_trace else {}),
         }
 
-    # 2b. Guardia de relevancia — off-topic sin keywords de perfil
-    # Solo se activa si no hay historial — con historial la conversación ya está encuadrada.
-    hay_historial = len(_historial) > 0
-    if not hay_historial and not guardia_relevancia(pregunta):
-        _trace["guardia_relevancia"] = False
-        _trace["bloqueado_en"]       = "guardia_relevancia"
+    # 2b. Agente de entrada — colapsa guardia_relevancia + detectar_intent_visitante
+    # + detectar_proyecto en una sola llamada (la detección de injection ya
+    # pasó por la guardia de ruido arriba, incondicional). Si el agente no
+    # está disponible o falla, cae al fallback determinista de abajo.
+    # Ver docs/AGENTE_GUARDIA.md secciones 3 y 6.
+    proyecto_activo_previo = _proyecto_activo()
+
+    # Filtrar turnos bloqueados antes de pasarle el historial al agente.
+    # Bug real encontrado con /debug: si un turno anterior se resolvió con
+    # el mensaje fijo rotativo (_RESPUESTAS_BLOQUEADO), y ese turno queda
+    # en el historial, el agente lo "ve" en el contexto y tiende a repetir
+    # el mismo mensaje fijo en vez de generar un reencauce real — aprende
+    # del propio parche viejo que se supone tiene que reemplazar.
+    historial_para_agente = [h for h in _historial if not h.get("bloqueado")]
+
+    resultado_agente = None
+    if _skills is not None:
+        try:
+            resultado_agente = agente_entrada(
+                pregunta, historial_para_agente, proyecto_activo_previo, skills=_skills
+            )
+        except Exception as e:
+            print(f"[rag_chain] agente_entrada falló inesperadamente: {e}")
+            resultado_agente = None
+
+    if resultado_agente is not None:
+        _trace["agente_entrada_usado"] = True
+
+    if resultado_agente is not None and resultado_agente["estado"] == "reencauzada":
+        # El agente detectó un desvío (off-topic, o injection que se le
+        # escapó a la guardia de ruido) y generó él mismo la respuesta de
+        # reencauce, en personaje. Antes de devolverla, pasa por UNA
+        # validación de agente_salida — sin retry, el retry de 3 intentos
+        # es solo para la respuesta del generador (paso 8).
+        respuesta_reencauce = resultado_agente["respuesta"]
+        validacion = None
+        try:
+            validacion = agente_salida(respuesta_reencauce, _texto_temas_skills(), pregunta, tipo="reencauce")
+        except Exception as e:
+            print(f"[rag_chain] agente_salida falló validando el reencauce: {e}")
+
+        if validacion is not None and validacion.get("valida"):
+            _trace["bloqueado_en"] = "agente_entrada"
+            _guardar_bloqueo(pregunta, respuesta_reencauce)
+            return {
+                "answer" : respuesta_reencauce,
+                "sources": [],
+                "blocked": True,
+                "revision_pendiente": False,
+                **({"trace": _trace} if include_trace else {}),
+            }
+
+        # El reencauce no validó (o el validador no está disponible) —
+        # cae al mensaje fijo rotativo, nunca se manda un texto sin revisar.
+        motivo = validacion.get("motivo") if validacion else "agente_salida no disponible"
+        print(f"[rag_chain] Reencauce del agente no validado ({motivo}) — usando mensaje fijo de fallback")
+        _trace["bloqueado_en"]   = "agente_salida_reencauce"
+        _trace["motivo_bloqueo"] = motivo
+        _trace["reencauce_descartado"] = respuesta_reencauce  # para QA — ver qué generó el agente aunque no se haya enviado
         msg = _respuesta_bloqueado()
         _guardar_bloqueo(pregunta, msg)
         return {
             "answer" : msg,
             "sources": [],
             "blocked": True,
+            "revision_pendiente": False,
             **({"trace": _trace} if include_trace else {}),
         }
 
-    # 3. Detectar intent del visitante — recruiter, cliente o neutro
-    intent_visitante = detectar_intent_visitante(pregunta)
-    cta_bloque       = _obtener_cta(intent_visitante)
-    _trace["intent"] = intent_visitante
+    if resultado_agente is not None and resultado_agente["estado"] == "enfocada":
+        # Camino agente — proyecto e intent ya decididos por él, sin pasar
+        # por las funciones deterministas de router.py.
+        proyecto_activo  = resultado_agente["proyecto_activo"]
+        intent_visitante = resultado_agente["intent"]
+        _trace["intent"] = intent_visitante
+        print(f"[rag_chain] agente_entrada — enfocada, proyecto={proyecto_activo!r}, intent={intent_visitante}")
+
+    else:
+        # ── Fallback determinista — guardia_relevancia/intent/proyecto ────
+        # guardia_entrada ya corrió arriba, incondicional — no se repite acá.
+        print("[rag_chain] agente_entrada no disponible — usando fallback determinista")
+
+        # Guardia de relevancia — solo se activa sin historial, igual que antes
+        hay_historial = len(_historial) > 0
+        if not hay_historial and not guardia_relevancia(pregunta):
+            _trace["guardia_relevancia"] = False
+            _trace["bloqueado_en"]       = "guardia_relevancia"
+            msg = _respuesta_bloqueado()
+            _guardar_bloqueo(pregunta, msg)
+            return {
+                "answer" : msg,
+                "sources": [],
+                "blocked": True,
+                "revision_pendiente": False,
+                **({"trace": _trace} if include_trace else {}),
+            }
+
+        intent_visitante = detectar_intent_visitante(pregunta)
+        _trace["intent"] = intent_visitante
+
+        # Proyecto activo — misma lógica que tenía _construir_contexto
+        # originalmente, movida acá porque esa función ya no la hace.
+        proyecto_activo = proyecto_activo_previo
+        if proyecto_activo:
+            proyecto_en_pregunta = detectar_proyecto(pregunta)
+            if proyecto_en_pregunta and proyecto_en_pregunta != proyecto_activo:
+                print(f"[fallback] Cambio de proyecto detectado: '{proyecto_activo}' → '{proyecto_en_pregunta}'")
+                proyecto_activo = None
+
+    cta_bloque = _obtener_cta(intent_visitante)
 
     # 3b. Preguntas de contacto puro — responder directo sin pasar por LLM
     _CONTACTO_DIRECTO = [
@@ -580,16 +811,17 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             "answer" : respuesta_contacto,
             "sources": [],
             "blocked": False,
+            "revision_pendiente": False,
         }
 
     # 4. Router — decidir fuentes
     fuentes = clasificar_fuentes(pregunta)
 
     # 5. Construir contexto desde todas las fuentes activas
-    ctx_proyecto, ctx_referencia, fuentes_usadas, chunks_raw = _construir_contexto(pregunta, fuentes)
+    ctx_proyecto, ctx_referencia, fuentes_usadas, chunks_raw = _construir_contexto(pregunta, fuentes, proyecto_activo)
     _trace["fuentes_activadas"] = fuentes_usadas
     _trace["chunks_count"]      = len(chunks_raw)
-    _trace["proyecto_activo"]   = _proyecto_activo()
+    _trace["proyecto_activo"]   = proyecto_activo
 
     # Contar chunks por fuente para el trace del dashboard
     if chunks_raw:
@@ -619,126 +851,186 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
         if historial_texto else ""
     )
 
-    # 7. Generar respuesta con el LLM
-    llm   = _get_llm()
-    chain = PROMPT_TEMPLATE | llm | StrOutputParser()
+    # 7-8. Generación con loop de reintento validado por agente_salida.
+    # Hasta 3 intentos: si agente_salida rechaza, el generador reintenta con
+    # el motivo como feedback. En el 3er intento se suma una búsqueda
+    # diagnóstica ampliada en ChromaDB. Si el validador no está disponible,
+    # cae a guardia_salida() determinista de una sola pasada (sin retry).
+    # Ver docs/AGENTE_GUARDIA.md sección 9.
 
-    try:
-        respuesta = chain.invoke({
-            "context_proyecto"  : ctx_proyecto or "Sin información específica de proyecto.",
-            "context_referencia": ctx_referencia or "Sin información adicional de referencia.",
-            "question"          : pregunta,
-            "historial_bloque"  : historial_bloque,
-            "cta_bloque"        : cta_bloque,
+    def _generar(feedback: str = "", contexto_extra: str = "") -> str:
+        """Arma el feedback y el contexto ampliado, delega en _invocar_generador
+        (función de módulo, separada para poder mockearla en tests sin
+        construir la chain real de LangChain)."""
+        bloque_feedback = ""
+        if feedback:
+            bloque_feedback = (
+                "--- CORRECCIÓN REQUERIDA ---\n"
+                f"Tu respuesta anterior fue rechazada por este motivo: {feedback}\n"
+                "Generá una respuesta nueva que lo corrija, manteniendo el resto de las reglas.\n\n"
+            )
+        ctx_ref_final = ctx_referencia
+        if contexto_extra:
+            ctx_ref_final = f"{ctx_referencia}\n\n---\n\n{contexto_extra}" if ctx_referencia else contexto_extra
+
+        return _invocar_generador(
+            ctx_proyecto, ctx_ref_final, pregunta,
+            historial_bloque + bloque_feedback, cta_bloque,
+        )
+
+    MAX_INTENTOS_SALIDA = 3
+    respuesta             = ""
+    motivo_anterior       = ""
+    intentos_log          = []
+    fuentes_diag          = []
+    validador_disponible  = True
+    validado_ok           = False
+
+    for intento in range(1, MAX_INTENTOS_SALIDA + 1):
+        contexto_extra = ""
+        if intento == MAX_INTENTOS_SALIDA:
+            try:
+                contexto_extra, fuentes_diag = _contexto_chromadb_diagnostico(pregunta, motivo_anterior)
+            except Exception as e:
+                print(f"[rag_chain] Búsqueda diagnóstica falló: {e}")
+
+        try:
+            respuesta = _generar(feedback=motivo_anterior, contexto_extra=contexto_extra)
+        except Exception as e:
+            # Errores de red/LLM — mismo manejo que antes, no tiene sentido
+            # reintentar un rate limit o timeout con el loop de contenido.
+            error_str = str(e)
+            print(f"[rag_chain] Error en LLM: {e}")
+
+            if "402" in error_str or "Payment Required" in error_str or "depleted" in error_str.lower():
+                print("[rag_chain] Créditos HuggingFace agotados — mensaje al usuario")
+                return {
+                    "answer" : (
+                        "El sistema está temporalmente fuera de servicio por mantenimiento. "
+                        "Podés contactarme directamente por WhatsApp para cualquier consulta."
+                    ),
+                    "sources": [],
+                    "blocked": False,
+                    "revision_pendiente": False,
+                }
+
+            if "429" in error_str or "Too Many Requests" in error_str or "rate limit" in error_str.lower():
+                print("[rag_chain] Rate limit LLM — mensaje al usuario")
+                return {
+                    "answer" : (
+                        "Hay mucha demanda en este momento. "
+                        "Intentá de nuevo en unos segundos o contactame por WhatsApp."
+                    ),
+                    "sources": [],
+                    "blocked": False,
+                    "revision_pendiente": False,
+                }
+
+            if "timeout" in error_str.lower() or "connection" in error_str.lower():
+                print("[rag_chain] Timeout LLM — mensaje al usuario")
+                return {
+                    "answer" : (
+                        "El sistema tardó demasiado en responder. "
+                        "Intentá de nuevo en un momento."
+                    ),
+                    "sources": [],
+                    "blocked": False,
+                    "revision_pendiente": False,
+                }
+
+            return {
+                "answer" : (
+                    "Hubo un problema al procesar tu pregunta. "
+                    "Podés intentar de nuevo o contactarme por WhatsApp."
+                ),
+                "sources": fuentes_usadas,
+                "blocked": False,
+                "revision_pendiente": False,
+            }
+
+        try:
+            contexto_validacion = f"{ctx_proyecto}\n\n{ctx_referencia}".strip()
+            validacion = agente_salida(respuesta, contexto_validacion, pregunta)
+        except Exception as e:
+            print(f"[rag_chain] agente_salida falló: {e}")
+            validacion = None
+
+        if validacion is None:
+            validador_disponible = False
+            break
+
+        motivo = validacion.get("motivo", "")
+        intentos_log.append({
+            "respuesta":      respuesta,
+            "motivo_rechazo": None if validacion.get("valida") else motivo,
         })
-    except Exception as e:
-        error_str = str(e)
-        print(f"[rag_chain] Error en LLM: {e}")
 
-        if "402" in error_str or "Payment Required" in error_str or "depleted" in error_str.lower():
-            print("[rag_chain] Créditos HuggingFace agotados — mensaje al usuario")
-            return {
-                "answer" : (
-                    "El sistema está temporalmente fuera de servicio por mantenimiento. "
-                    "Podés contactarme directamente por WhatsApp para cualquier consulta."
-                ),
-                "sources": [],
-                "blocked": False,
-            }
+        if validacion.get("valida"):
+            validado_ok = True
+            _trace["reintentos_salida"] = intento - 1
+            break
 
-        if "429" in error_str or "Too Many Requests" in error_str or "rate limit" in error_str.lower():
-            print("[rag_chain] Rate limit LLM — mensaje al usuario")
-            return {
-                "answer" : (
-                    "Hay mucha demanda en este momento. "
-                    "Intentá de nuevo en unos segundos o contactame por WhatsApp."
-                ),
-                "sources": [],
-                "blocked": False,
-            }
+        motivo_anterior = motivo
+        print(f"[rag_chain] agente_salida rechazó intento {intento}/{MAX_INTENTOS_SALIDA}: {motivo_anterior}")
 
-        if "timeout" in error_str.lower() or "connection" in error_str.lower():
-            print("[rag_chain] Timeout LLM — mensaje al usuario")
-            return {
-                "answer" : (
-                    "El sistema tardó demasiado en responder. "
-                    "Intentá de nuevo en un momento."
-                ),
-                "sources": [],
-                "blocked": False,
-            }
+    if not validador_disponible:
+        # ── Fallback determinista — guardia_salida original, sin retry ────
+        print("[rag_chain] agente_salida no disponible — usando guardia_salida determinista")
+        if not guardia_salida(respuesta):
+            hay_historial_activo = len(_historial) > 0
+            if not hay_historial_activo:
+                _trace["guardia_salida"] = False
+                _trace["bloqueado_en"]   = "guardia_salida"
+                return {
+                    "answer" : RESPUESTA_FUERA_DE_FOCO,
+                    "sources": [],
+                    "blocked": True,
+                    "revision_pendiente": False,
+                    **({"trace": _trace} if include_trace else {}),
+                }
+            if len(respuesta.strip().split()) <= 5:
+                _trace["guardia_salida"] = False
+                _trace["bloqueado_en"]   = "guardia_salida"
+                return {
+                    "answer" : RESPUESTA_FUERA_DE_FOCO,
+                    "sources": [],
+                    "blocked": True,
+                    "revision_pendiente": False,
+                    **({"trace": _trace} if include_trace else {}),
+                }
+            # Respuesta larga sin keywords pero con historial — dejar pasar
 
-        return {
-            "answer" : (
-                "Hubo un problema al procesar tu pregunta. "
-                "Podés intentar de nuevo o contactarme por WhatsApp."
-            ),
-            "sources": fuentes_usadas,
-            "blocked": False,
-        }
+    elif not validado_ok:
+        # Se agotaron los 3 intentos sin validar — se devuelve igual, con
+        # bandera, y se loguea para revisión manual (ver sección 9b del doc).
+        _trace["reintentos_salida"]  = MAX_INTENTOS_SALIDA
+        _trace["revision_pendiente"] = True
+        _trace["motivo_bloqueo"]     = motivo_anterior  # motivo del último rechazo
+        _loggear_revision_pendiente(
+            pregunta, proyecto_activo, intentos_log,
+            fuentes_originales = fuentes_usadas,
+            fuentes_diagnostico = fuentes_diag,
+            respuesta_final     = respuesta,
+        )
 
-    # 8. Guardia de salida
-    # Sin historial: exige keywords del perfil en la respuesta.
-    # Con historial: solo bloquea respuestas muy cortas sin keywords —
-    # el contexto conversacional garantiza que estamos hablando del perfil.
-    if not guardia_salida(respuesta):
-        hay_historial_activo = len(_historial) > 0
-        if not hay_historial_activo:
-            _trace["guardia_salida"] = False
-            _trace["bloqueado_en"]   = "guardia_salida"
-            return {
-                "answer" : RESPUESTA_FUERA_DE_FOCO,
-                "sources": [],
-                "blocked": True,
-                **({"trace": _trace} if include_trace else {}),
-            }
-        # Con historial — solo bloquear si la respuesta es muy corta (≤5 palabras)
-        if len(respuesta.strip().split()) <= 5:
-            _trace["guardia_salida"] = False
-            _trace["bloqueado_en"]   = "guardia_salida"
-            return {
-                "answer" : RESPUESTA_FUERA_DE_FOCO,
-                "sources": [],
-                "blocked": True,
-                **({"trace": _trace} if include_trace else {}),
-            }
-        # Respuesta larga sin keywords pero con historial — dejar pasar
-
-    # 9. Guardar en historial — proyecto_activo detectado en la respuesta
-    proyecto_en_pregunta  = detectar_proyecto(pregunta)
-    proyecto_en_respuesta = detectar_proyecto(respuesta)
-
-    if proyecto_en_pregunta:
-        proyecto_detectado = proyecto_en_pregunta
-    elif proyecto_en_respuesta:
-        nombre_proyecto = proyecto_en_respuesta.replace("_", " ").lower()
-        alias = {
-            "whatsapp_booking_bot": ["viner", "whatsapp", "booking bot"],
-            "that_day_london":      ["that day", "london"],
-            "job_agent":            ["job agent", "job_agent"],
-            "rag_bot":              ["rag bot", "rag_bot"],
-        }
-        nombres_validos = alias.get(proyecto_en_respuesta, [nombre_proyecto])
-        if any(n in respuesta.lower() for n in nombres_validos):
-            proyecto_detectado = proyecto_en_respuesta
-        else:
-            proyecto_detectado = None
-    else:
-        proyecto_detectado = None
-
+    # 9. Guardar en historial — proyecto_activo ya fue decidido ANTES de
+    # generar (por agente_entrada o por el fallback determinista, más
+    # arriba). Ya no hace falta re-detectarlo de la respuesta con
+    # detectar_proyecto() + alias — esa lógica quedó obsoleta acá.
     _historial.append({
         "pregunta"       : pregunta,
         "respuesta"      : respuesta,
-        "proyecto_activo": proyecto_detectado,
+        "proyecto_activo": proyecto_activo,
     })
-    if proyecto_detectado:
-        print(f"[historial] Proyecto activo: '{proyecto_detectado}'")
+    if proyecto_activo:
+        print(f"[historial] Proyecto activo: '{proyecto_activo}'")
     print(f"[historial] {len(_historial)}/{MAX_HISTORIAL} interacciones guardadas")
 
     return {
-        "answer"  : respuesta,
-        "sources" : fuentes_usadas,
-        "blocked" : False,
+        "answer"            : respuesta,
+        "sources"           : fuentes_usadas,
+        "blocked"           : False,
+        "revision_pendiente": _trace["revision_pendiente"],
         **({"contexts": chunks_raw} if include_contexts else {}),
         **({"trace": _trace} if include_trace else {}),
     }
