@@ -110,7 +110,7 @@ def _validar_input(texto: str) -> tuple[bool, str]:
 app = FastAPI(
     title       = "Gastón RAG API",
     description = "Sistema RAG personal — responde preguntas sobre Gastón Blanco",
-    version     = "1.0.0",
+    version     = "1.2.0",
 )
 
 # ── Templates y datos del dashboard ──────────────────────────────────────────
@@ -174,11 +174,15 @@ app.add_middleware(
 
 class PreguntaRequest(BaseModel):
     question: str
+    debug:    bool = False  # opcional — si True, la respuesta incluye trace
+    reset:    bool = False  # opcional — si True, limpia el historial antes de responder
 
 class RespuestaResponse(BaseModel):
-    answer:  str
-    sources: list[str]
-    blocked: bool = False
+    answer:             str
+    sources:            list[str]
+    blocked:            bool = False
+    revision_pendiente: bool = False
+    trace:              dict | None = None  # solo si debug=True en el request
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
@@ -364,8 +368,23 @@ def ask(
     Requiere header: X-API-Key: <token>
     Rate limit: 20 requests por minuto por IP
     Filtros: longitud máx 300 chars, sin repetición de chars/palabras, solo ASCII+español
+
+    Body opcional: {"question": "...", "debug": true, "reset": true}
+      - debug=true → la respuesta incluye "trace" con el detalle del pipeline
+        (guardias, agente de entrada, reintentos del agente de salida, etc.)
+      - reset=true → limpia el historial conversacional ANTES de responder
+        esta pregunta. El historial vive en el proceso del servidor, no por
+        sesión de chat.py — sin esto, pruebas de QA consecutivas pueden
+        arrastrar contexto de la prueba anterior (incluidos turnos
+        bloqueados, que el agente de entrada puede terminar imitando).
+    Pensado para QA manual (scripts/chat.py --debug), no para el frontend público.
     """
     pregunta = body.question.strip() if body.question else ""
+
+    if body.reset:
+        from app.rag_chain import limpiar_historial
+        limpiar_historial()
+        print("[ask] Historial reseteado por request")
 
     # Validación básica
     if not pregunta:
@@ -381,10 +400,12 @@ def ask(
             blocked = True,
         )
 
-    resultado = responder(pregunta)
+    resultado = responder(pregunta, include_trace=body.debug)
 
     return RespuestaResponse(
-        answer  = resultado["answer"],
-        sources = resultado["sources"],
-        blocked = resultado["blocked"],
+        answer             = resultado["answer"],
+        sources            = resultado["sources"],
+        blocked            = resultado["blocked"],
+        revision_pendiente = resultado.get("revision_pendiente", False),
+        trace              = resultado.get("trace") if body.debug else None,
     )
