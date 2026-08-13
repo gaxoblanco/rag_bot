@@ -189,7 +189,7 @@ class RespuestaResponse(BaseModel):
 @app.get("/health")
 def health():
     """Verifica que la API está corriendo. Sin autenticación."""
-    return {"status": "ok", "version": "1.0.0"}
+    return {"status": "ok", "version": "1.2.0"}
 
 
 @app.get("/", response_class=HTMLResponse)
