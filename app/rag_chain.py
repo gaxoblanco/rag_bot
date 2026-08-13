@@ -677,6 +677,46 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             **({"trace": _trace} if include_trace else {}),
         }
 
+    # 2a2. Preguntas de contacto puro — shortcut determinista, ANTES del
+    # agente. Bug real encontrado en producción: "¿Cómo me contacto para
+    # contratar tus servicios?" fue rechazada — el chequeo vivía DESPUÉS
+    # del agente de entrada, así que si el agente clasificaba la pregunta
+    # como 'reencauzada' (que pasó acá, probablemente porque "contactar/
+    # contratar" no es un tema del mapa temático de skills_guardia.json),
+    # la función retornaba antes de llegar a este chequeo. Una pregunta de
+    # contacto/contratación es la prioridad de negocio más alta de todo el
+    # sistema — no puede depender del juicio del LLM. Se adelanta acá,
+    # inmediatamente después de la guardia de ruido, con intent hardcodeado
+    # a "cliente" (preguntar cómo contratar ya es señal de intent).
+    _CONTACTO_DIRECTO = [
+        "podés ayudarme", "podes ayudarme", "can you help",
+        "necesito ayuda", "quiero contactarte", "cómo te contacto",
+        "como te contacto", "cómo puedo contactarte", "como puedo contactarte",
+        "cómo me contacto", "como me contacto", "cómo te encuentro", "como te encuentro",
+        "cómo puedo hablar", "como puedo hablar", "cómo hablo", "como hablo",
+        "cómo me comunico", "como me comunico", "cómo te escribo", "como te escribo",
+        "estás disponible", "estas disponible", "available",
+        "podés hacer", "podes hacer", "can you build", "can you develop",
+        "tengo un proyecto", "tengo una idea", "necesito desarrollar",
+        "necesito construir", "quiero desarrollar", "quiero construir",
+        "cuánto cobrás", "cuanto cobras", "cuánto sale", "cuanto sale",
+        "me podés ayudar", "me podes ayudar",
+        "quiero contratarte", "quiero contratar", "quiero trabajar con vos",
+        "para contratar", "cómo te contrato", "como te contrato",
+        "cómo puedo contratarte", "como puedo contratarte",
+        "how can i contact", "how do i contact", "how to reach", "how can i hire",
+    ]
+    texto_lower = pregunta.lower()
+    if any(kw in texto_lower for kw in _CONTACTO_DIRECTO):
+        respuesta_contacto = "Claro. " + _obtener_cta("cliente")
+        return {
+            "answer" : respuesta_contacto,
+            "sources": [],
+            "blocked": False,
+            "revision_pendiente": False,
+            **({"trace": _trace} if include_trace else {}),
+        }
+
     # 2b. Agente de entrada — colapsa guardia_relevancia + detectar_intent_visitante
     # + detectar_proyecto en una sola llamada (la detección de injection ya
     # pasó por la guardia de ruido arriba, incondicional). Si el agente no
@@ -787,32 +827,6 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 proyecto_activo = None
 
     cta_bloque = _obtener_cta(intent_visitante)
-
-    # 3b. Preguntas de contacto puro — responder directo sin pasar por LLM
-    _CONTACTO_DIRECTO = [
-        "podés ayudarme", "podes ayudarme", "can you help",
-        "necesito ayuda", "quiero contactarte", "cómo te contacto",
-        "como te contacto", "cómo puedo contactarte", "como puedo contactarte",
-        "cómo puedo hablar", "como puedo hablar", "cómo hablo", "como hablo",
-        "cómo me comunico", "como me comunico", "cómo te escribo", "como te escribo",
-        "estás disponible", "estas disponible", "available",
-        "podés hacer", "podes hacer", "can you build", "can you develop",
-        "tengo un proyecto", "tengo una idea", "necesito desarrollar",
-        "necesito construir", "quiero desarrollar", "quiero construir",
-        "cuánto cobrás", "cuanto cobras", "cuánto sale", "cuanto sale",
-        "me podés ayudar", "me podes ayudar",
-        "quiero contratarte", "quiero contratar", "quiero trabajar con vos",
-        "how can i contact", "how do i contact", "how to reach",
-    ]
-    texto_lower = pregunta.lower()
-    if any(kw in texto_lower for kw in _CONTACTO_DIRECTO):
-        respuesta_contacto = "Claro. " + cta_bloque
-        return {
-            "answer" : respuesta_contacto,
-            "sources": [],
-            "blocked": False,
-            "revision_pendiente": False,
-        }
 
     # 4. Router — decidir fuentes
     fuentes = clasificar_fuentes(pregunta)
