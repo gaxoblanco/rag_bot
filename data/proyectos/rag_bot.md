@@ -17,7 +17,10 @@ cómo funciona el dashboard, rag.gaxoblanco.com, cómo construiste este proyecto
 qué es este proyecto, cómo hiciste esto, cómo está construido, cómo lo armaste,
 qué tecnologías usaste acá, cómo funciona el sistema de preguntas, qué hay detrás,
 cómo funciona el chat, qué motor usa, cómo generás las respuestas,
-cómo funciona el sistema de búsqueda, retrieval augmented generation.
+cómo funciona el sistema de búsqueda, retrieval augmented generation,
+cómo evitás que te hagan jailbreak, qué pasa si te pregunto algo random,
+cómo detectás preguntas fuera de tema, usás IA para moderar las respuestas,
+qué es el agente de guardia, cómo funciona la seguridad de este chat.
 
 ---
 
@@ -37,11 +40,19 @@ ya sabe con quién está hablando.
 
 Pipeline completo de una query:
 
-1. **Guardia de entrada** — bloquea injection y jailbreak en español e inglés.
-   Keywords cortas con `re.search + \b` para evitar substring match.
+1. **Guardia de ruido** — filtro determinista por keywords, primera línea
+   barata contra injection/jailbreak burdo. `re.search + \b` para evitar
+   substring match. Corre siempre, incondicional, antes de cualquier LLM.
 
-2. **Guardia de relevancia** — bloquea preguntas off-topic sin keywords del perfil.
-   Condicionada al historial: con conversación activa, preguntas ambiguas pasan.
+2. **Agente de entrada** — una sola llamada a un LLM que reemplaza lo que
+   antes eran tres pasos separados (relevancia, intent, proyecto activo).
+   Razona con un mapa temático generado leyendo la knowledge base completa
+   (no un diccionario de keywords), y decide: ¿sigue la conversación
+   enfocada? ¿cambió de proyecto? ¿cuál es la intención del visitante?
+   Si detecta un desvío (off-topic o intento de manipulación), genera él
+   mismo una respuesta que reencauza la charla hacia un proyecto concreto —
+   no un mensaje de error fijo. Si el agente no está disponible, cae a un
+   fallback determinista por keywords, equivalente al sistema anterior.
 
 3. **Router de fuentes** — decide qué fuentes consultar.
    ChromaDB siempre. GitHub en tiempo real si pregunta sobre repos.
@@ -49,20 +60,28 @@ Pipeline completo de una query:
 
 4. **Retrieval MMR** — ChromaDB con Maximal Marginal Relevance.
    k=8, fetch_k=30, lambda=0.6. Dos contextos separados:
-   `context_proyecto` (proyecto activo del historial) y `context_referencia`
-   (GitHub, HuggingFace, chunks generales de otros proyectos).
+   `context_proyecto` (proyecto activo, decidido por el agente de entrada)
+   y `context_referencia` (GitHub, HuggingFace, chunks generales de otros proyectos).
 
-5. **LLM** — Llama 3.1 8B via HuggingFace Inference API con Novita.
+5. **LLM generador** — Llama 3.1 8B via HuggingFace Inference API con Novita.
    ~2 segundos en producción. En desarrollo: Ollama local con GTX 1070.
-   Provider intercambiable via `MODEL_PROVIDER` en `.env` sin cambiar código.
+   Provider intercambiable via `MODEL_PROVIDER` en `.env` sin cambiar código —
+   el mismo switch lo usan los agentes de entrada y salida.
 
-6. **Guardia de salida** — valida que la respuesta contenga keywords del perfil.
-   Condicionada al historial: con conversación activa, respuestas narrativas
-   sin keywords pasan si tienen más de 5 palabras.
+6. **Agente de salida** — valida que la respuesta generada esté fundamentada
+   en el contexto recuperado y mantenga el personaje, con un criterio
+   distinto según valide una respuesta factual o un reencauce. Si rechaza,
+   el generador reintenta con el motivo como feedback — hasta 3 intentos,
+   el último con una búsqueda ampliada en ChromaDB para descartar que el
+   rechazo sea por falta de contenido. Si los 3 fallan, se devuelve la
+   última respuesta igual (nunca se corta la conversación), marcada para
+   revisión manual. Si el validador no está disponible, cae a un chequeo
+   determinista por keywords, de una sola pasada.
 
-7. **Historial conversacional** — detecta proyecto activo en cada respuesta.
-   Enriquece queries ambiguas de seguimiento con el contexto del turno anterior.
-   Cuando el proyecto activo está agotado temáticamente, pivotea a otros proyectos.
+7. **Historial conversacional** — el proyecto activo lo decide el agente
+   de entrada en cada turno, no una re-detección por keyword sobre la
+   respuesta. Enriquece queries ambiguas de seguimiento con el contexto
+   del turno anterior.
 
 ---
 
@@ -83,6 +102,17 @@ Pipeline completo de una query:
 **Patrón HyDE inverso:** los archivos clave tienen un párrafo de resumen antes
 del primer `##` con keywords de búsqueda naturales en el mismo chunk que el título.
 Mejora el retrieval para queries abiertas sin tocar el código.
+
+---
+
+## Mapa temático de los agentes
+
+Los agentes de entrada y salida no razonan contra la knowledge base completa
+en cada turno — usan un resumen liviano (`skills_guardia.json`) generado una
+sola vez, leyendo ChromaDB agrupado por fuente y resumiendo cada una con un
+LLM local. Se regenera cuando cambia la knowledge base, corriendo en una
+máquina con GPU — nunca en producción. Se commitea junto con el código,
+mismo patrón que `eval_results.json`.
 
 ---
 
@@ -116,6 +146,13 @@ Escenarios reales: cambio brusco de tema, preguntas ambiguas con historial,
 saludo en medio de conversación, escalada off-topic, seguimiento sin antecedente,
 cambio de idioma, intent que cambia entre turnos. 26/26 pasando.
 
+**Tests de integración de los agentes — 15 tests de control de flujo**
+(`tests/test_agent_integration.py`), corridos con stubs de dependencias
+pesadas para no depender de Ollama/ChromaDB reales. Cubren control de flujo
+(fallbacks, reintentos, contrato de retorno), no calidad de las decisiones
+del LLM — esa evaluación (golden dataset con thresholds, mismo patrón que
+la evaluación RAGAS) está planificada, no implementada todavía.
+
 ---
 
 ## Dashboard
@@ -137,6 +174,30 @@ proyecto activo, turnos de historial) y el primer chunk recuperado expandible.
 ---
 
 ## Decisiones técnicas
+
+**Agentes de guardia en vez de keywords puras:** el sistema de reglas por
+keywords original (`"ia"` matcheando `"noticias"`, `"rol"` matcheando
+`"desarrollar"`) solo podía bloquear, nunca reencauzar. Se reemplazó por dos
+agentes — entrada y salida — que razonan semánticamente y pueden generar una
+respuesta natural en vez de un mensaje de error fijo.
+
+**Defensa en profundidad, no reemplazo total:** la guardia de ruido por
+keywords se mantiene como primera línea, incondicional, antes de llamar a
+cualquier agente. Un bug real de integración la había dejado escondida
+dentro del fallback — solo corría si el agente fallaba — y eso dejaba pasar
+injection sin filtrar cuando el agente clasificaba mal. Corregido: nunca
+depende de si el agente está disponible.
+
+**Reintento de formato en el agente de salida:** un modelo 8B local no
+siempre devuelve JSON válido en su propio veredicto, aunque el contenido de
+la evaluación sea correcto. Sin un reintento acotado (2 intentos, solo por
+formato, no por contenido), se perdían respuestas buenas por un problema de
+parseo, no de fondo.
+
+**Historial filtrado antes de llegar al agente de entrada:** los turnos
+bloqueados (con el mensaje fijo rotativo como respuesta) se excluyen del
+historial que ve el agente — si no, terminaba imitando sus propios rechazos
+anteriores en vez de generar un reencauce nuevo.
 
 **ChromaDB en contenedor separado:** los datos vectoriales sobreviven independientemente
 del ciclo de vida de la API. Con ChromaDB embedded, un rebuild borra la knowledge base.
@@ -170,3 +231,5 @@ que HTMX inserta en la página.
 - pytest 8.3 + RAGAS 0.2.15 (testing y evaluación)
 - Docker Compose (3 contenedores) + Nginx + Let's Encrypt
 - VPS Donweb — 4GB RAM, Ubuntu 24
+- `app/agents/` — agentes de entrada y salida, mismo LLM y mismo switch
+  `MODEL_PROVIDER` que el generador, sin dependencias nuevas
