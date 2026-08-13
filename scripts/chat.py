@@ -8,6 +8,7 @@ Uso:
     python scripts/chat.py                        # apunta a localhost:8080
     python scripts/chat.py --url http://servidor:8080
     python scripts/chat.py --url http://servidor:8080 --key MI_API_KEY
+    python scripts/chat.py --debug                # arranca con el trace activado
     docker compose -f docker/docker-compose.yml exec -it api python scripts/chat.py --key NXiMH3uVl15myKwG7VTPkzd4hTvWlAZUK6TZ9FTl8dw --url http://localhost:8000
     
 
@@ -15,6 +16,14 @@ Comandos especiales durante el chat:
     /salir    — termina la sesión
     /sources  — muestra las fuentes de la última respuesta
     /tiempo   — muestra el tiempo de la última respuesta
+    /debug    — activa/desactiva el trace del pipeline (guardias, agente
+                de entrada, reintentos del agente de salida, motivo de
+                bloqueo) — pide el modo debug al endpoint /ask
+    /reset    — limpia el historial conversacional del servidor. El
+                historial vive en el proceso de la API, no en esta sesión
+                de chat — sin esto, pruebas consecutivas pueden arrastrar
+                contexto de la prueba anterior (incluidos turnos bloqueados,
+                que el agente de entrada puede terminar imitando)
     /ayuda    — muestra estos comandos
 """
 
@@ -53,8 +62,38 @@ def print_ayuda():
     print("  /salir   — termina la sesión")
     print("  /sources — fuentes de la última respuesta")
     print("  /tiempo  — tiempo de la última respuesta")
+    print("  /debug   — activa/desactiva el trace del pipeline")
+    print("  /reset   — limpia el historial del servidor (próxima pregunta)")
     print("  /ayuda   — muestra esta ayuda")
     print()
+
+def print_trace(trace: dict):
+    """Imprime el trace del pipeline de forma legible — pensado para
+    diagnosticar por qué una pregunta se bloqueó o se reencauzó."""
+    if not trace:
+        print("  (sin trace — ¿está /debug activado?)")
+        return
+
+    def _check(v):
+        return "✓" if v else "✗"
+
+    print("  ── trace ─────────────────────────────────────")
+    print(f"  agente de entrada usado : {_check(trace.get('agente_entrada_usado'))}")
+    print(f"  intent                  : {trace.get('intent', '—')}")
+    print(f"  proyecto activo         : {trace.get('proyecto_activo') or '—'}")
+    print(f"  guardia entrada         : {_check(trace.get('guardia_entrada', True))}")
+    print(f"  guardia relevancia      : {_check(trace.get('guardia_relevancia', True))}")
+    print(f"  guardia salida          : {_check(trace.get('guardia_salida', True))}")
+    print(f"  reintentos agente salida: {trace.get('reintentos_salida', 0)}")
+    print(f"  bloqueado en            : {trace.get('bloqueado_en') or '—'}")
+    if trace.get("motivo_bloqueo"):
+        print(f"  motivo del bloqueo      : {trace['motivo_bloqueo']}")
+    if trace.get("reencauce_descartado"):
+        print(f"  reencauce descartado    : {trace['reencauce_descartado'][:150]}")
+    print(f"  fuentes activadas       : {', '.join(trace.get('fuentes_activadas', [])) or '—'}")
+    print(f"  chunks recuperados      : {trace.get('chunks_count', 0)}")
+    print("  ──────────────────────────────────────────────")
+
 
 def check_health(url: str) -> bool:
     """Verifica que la API esté corriendo antes de empezar."""
@@ -72,13 +111,15 @@ def check_health(url: str) -> bool:
         print(f"  ✗ Error al verificar health: {e}")
         return False
 
-def preguntar(url: str, key: str, question: str) -> dict:
-    """Envía una pregunta al endpoint /ask y devuelve el resultado."""
+def preguntar(url: str, key: str, question: str, debug: bool = False, reset: bool = False) -> dict:
+    """Envía una pregunta al endpoint /ask y devuelve el resultado.
+    Si debug=True, pide el trace del pipeline. Si reset=True, limpia el
+    historial del servidor antes de responder esta pregunta."""
     headers = {
         "Content-Type": "application/json",
         "X-API-Key": key,
     }
-    payload = {"question": question}
+    payload = {"question": question, "debug": debug, "reset": reset}
 
     t_inicio = time.time()
     response = requests.post(f"{url}/ask", json=payload, headers=headers, timeout=30)
@@ -100,7 +141,9 @@ def main():
     parser = argparse.ArgumentParser(description="Chat QA para gaston_rag")
     parser.add_argument("--url", default=DEFAULT_URL, help="URL base de la API")
     parser.add_argument("--key", default=DEFAULT_KEY, help="API key (X-API-Key)")
+    parser.add_argument("--debug", action="store_true", help="Arranca con el trace del pipeline activado")
     args = parser.parse_args()
+    debug_activo = args.debug
 
     if not args.key:
         print("Error: API key no encontrada.")
@@ -118,6 +161,7 @@ def main():
     print()
 
     ultimo_resultado = None
+    reset_pendiente  = False  # flag de un solo uso — se consume en la próxima pregunta
 
     while True:
         try:
@@ -152,21 +196,49 @@ def main():
                 print("\n  Sin datos aún.\n")
             continue
 
+        if entrada.lower() == "/debug":
+            debug_activo = not debug_activo
+            estado = "activado" if debug_activo else "desactivado"
+            print(f"\n  Debug {estado}.\n")
+            continue
+
+        if entrada.lower() == "/reset":
+            reset_pendiente = True
+            print("\n  Se va a limpiar el historial del servidor con la próxima pregunta.\n")
+            continue
+
         # Pregunta normal
         try:
-            resultado = preguntar(args.url, args.key, entrada)
+            resultado = preguntar(args.url, args.key, entrada, debug=debug_activo, reset=reset_pendiente)
             ultimo_resultado = resultado
+            if reset_pendiente:
+                print("  (historial reseteado)")
+                reset_pendiente = False
 
             print()
 
+            # FIX: antes esto solo mostraba "[BLOQUEADO]" y descartaba
+            # resultado['answer'] — pero cuando el agente de entrada
+            # reencauza (Fase C), esa respuesta natural viaja en 'answer'
+            # aunque blocked=True. Sin verla, no había forma de saber si
+            # el reencauce funcionó o si cayó al mensaje fijo de siempre.
+            etiquetas = []
             if resultado.get("blocked"):
-                print("  [BLOQUEADO] La pregunta fue rechazada por el sistema de seguridad.")
+                etiquetas.append("bloqueado")
+            if resultado.get("revision_pendiente"):
+                etiquetas.append("revisión pendiente")
+            sufijo = f"  [{' · '.join(etiquetas)}]" if etiquetas else ""
+
+            print(f"Gastón: {resultado['answer']}{sufijo}")
+
+            if resultado.get("sources"):
+                print(f"\n  [{resultado['_tiempo']}s · fuentes: {', '.join(resultado['sources'])}]")
             else:
-                print(f"Gastón: {resultado['answer']}")
-                if resultado.get("sources"):
-                    print(f"\n  [{resultado['_tiempo']}s · fuentes: {', '.join(resultado['sources'])}]")
-                else:
-                    print(f"\n  [{resultado['_tiempo']}s]")
+                print(f"\n  [{resultado['_tiempo']}s]")
+
+            if debug_activo:
+                print()
+                print_trace(resultado.get("trace", {}))
 
             print()
 
