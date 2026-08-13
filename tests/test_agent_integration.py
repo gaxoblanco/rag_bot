@@ -155,6 +155,31 @@ def test_reencauzada_no_validada_cae_a_mensaje_fijo():
         assert resultado["answer"] in rag_chain._RESPUESTAS_BLOQUEADO
 
 
+def test_reencauce_se_valida_con_criterio_de_reencauce_no_de_respuesta():
+    """
+    Caso real encontrado con /debug en chat.py: un reencauce natural y
+    coherente fue rechazado por 'no estar fundamentado en el contexto' —
+    un criterio que no aplica a un mensaje puramente conversacional.
+    agente_salida() tiene que recibir tipo='reencauce' para el reencauce
+    del agente de entrada, y tipo='respuesta' (default) para el generador.
+    """
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada, \
+         patch.object(rag_chain, "agente_salida", return_value={"valida": True}) as mock_salida:
+        mock_entrada.return_value = {
+            "estado": "reencauzada",
+            "respuesta": "No estoy aquí para hablar de comida, pero contame si querés saber de mis proyectos.",
+        }
+
+        rag_chain.responder("quiero comer mandarinas")
+
+        # La llamada tiene que haber pasado tipo="reencauce" — si quedó en el
+        # default ("respuesta"), el criterio de validación es el incorrecto
+        # y vuelve a producir el falso rechazo que motivó este fix.
+        _, kwargs = mock_salida.call_args
+        assert kwargs.get("tipo") == "reencauce"
+
+
+
 def test_reencauzada_con_validador_caido_tambien_cae_a_mensaje_fijo():
     """Si agente_salida explota (no devuelve None controlado, sino que
     tira una excepción real), tampoco se manda el texto sin revisar."""
@@ -169,6 +194,43 @@ def test_reencauzada_con_validador_caido_tambien_cae_a_mensaje_fijo():
 
 
 # ── 3. Fallback determinista cuando el agente de entrada no está disponible ─
+
+def test_historial_bloqueado_no_contamina_agente_entrada():
+    """
+    Bug real encontrado con /debug: un turno bloqueado anterior (con el
+    mensaje fijo rotativo como 'respuesta') quedaba en el historial que
+    recibía agente_entrada — el agente terminaba imitando ese mensaje fijo
+    en vez de generar un reencauce real. El historial que llega al agente
+    tiene que excluir los turnos marcados bloqueado=True.
+    """
+    # Simula un turno bloqueado ya guardado en el historial (como lo deja
+    # _guardar_bloqueo real)
+    rag_chain._historial.append({
+        "pregunta": "pregunta off-topic anterior",
+        "respuesta": "Solo puedo responder preguntas sobre Gastón Blanco y su perfil profesional.",
+        "proyecto_activo": None,
+        "bloqueado": True,
+    })
+    # Y un turno normal, sí válido, que el agente SÍ debería ver
+    rag_chain._historial.append({
+        "pregunta": "¿qué es Lineup?",
+        "respuesta": "Trabajé en Lineup con Spotify.",
+        "proyecto_activo": "lineup",
+    })
+
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada, \
+         patch.object(rag_chain, "agente_salida", return_value={"valida": True}), \
+         patch.object(rag_chain, "_invocar_generador", return_value="Trabajé en Lineup con Spotify."):
+        mock_entrada.return_value = {"estado": "enfocada", "proyecto_activo": "lineup", "intent": "neutro"}
+
+        rag_chain.responder("¿y el CSS?")
+
+        historial_recibido = mock_entrada.call_args[0][1]  # segundo arg posicional
+        preguntas_vistas = [h["pregunta"] for h in historial_recibido]
+        assert "pregunta off-topic anterior" not in preguntas_vistas
+        assert "¿qué es Lineup?" in preguntas_vistas
+
+
 
 def test_agente_entrada_none_usa_fallback_determinista():
     """Sin skills_guardia.json (o si el agente falla), el pipeline tiene
