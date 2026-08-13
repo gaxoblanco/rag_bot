@@ -232,6 +232,45 @@ def test_historial_bloqueado_no_contamina_agente_entrada():
 
 
 
+def test_contacto_directo_corre_antes_del_agente():
+    """
+    Bug real encontrado en producción: '¿Cómo me contacto para contratar
+    tus servicios?' fue rechazada porque el chequeo de contacto directo
+    vivía DESPUÉS del agente de entrada — si el agente clasificaba la
+    pregunta como 'reencauzada' (pasó de verdad, "contactar/contratar" no
+    es un tema del mapa temático), la función retornaba antes de llegar
+    al chequeo. Se movió antes del agente — nunca debería ni llamarlo.
+    """
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada:
+        resultado = rag_chain.responder("¿Cómo me contacto para contratar tus servicios?")
+
+        mock_entrada.assert_not_called()
+        assert resultado["blocked"] is False
+        assert "Claro." in resultado["answer"]
+
+
+
+def test_sobre_mi_directo_corre_antes_del_agente():
+    """
+    Bug real encontrado en producción, 3 veces seguidas: 'contame sobre
+    vos' / 'quién sos' se clasificaba como off-topic — el mapa temático no
+    representa bien esta pregunta tan básica y común. Se sacó del juicio
+    del LLM, mismo criterio que _CONTACTO_DIRECTO — el agente ni debería
+    llamarse.
+    """
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada, \
+         patch.object(rag_chain, "agente_salida", return_value={"valida": True}), \
+         patch.object(rag_chain, "_invocar_generador", return_value="Empecé a programar en 2020, en Argentina."):
+
+        resultado = rag_chain.responder("contame sobre vos", include_trace=True)
+
+        mock_entrada.assert_not_called()
+        assert resultado["blocked"] is False
+        assert resultado["trace"]["proyecto_activo"] == "experiencia_y_perfil"
+        assert resultado["trace"]["agente_entrada_usado"] is False
+
+
+
 def test_agente_entrada_none_usa_fallback_determinista():
     """Sin skills_guardia.json (o si el agente falla), el pipeline tiene
     que seguir funcionando con router.py — sin romperse."""
