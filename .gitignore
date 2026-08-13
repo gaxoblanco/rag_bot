@@ -17,3 +17,6 @@ data/chroma/
 
 # OS
 .DS_Store
+
+data/revision_pendiente.jsonl
+data/.ingest_state.json

@@ -401,7 +401,7 @@ Este fallback cubre tanto errores de parseo como caídas de Ollama/HF.
 | C | Prototipo `agente_entrada()` con Ollama local + fallback | ✅ Completo — probado contra Ollama real, incluida detección de injection sin apoyo de keywords |
 | D | Prototipo `agente_salida()` + loop de reintento en `rag_chain.py` | ✅ Completo — validado con el caso real de reencauce alucinado |
 | E | Integración completa en `rag_chain.py`, reemplazo de las llamadas actuales del router | ✅ Completo — 13 tests de integración, corridos contra código real con stubs y contra el entorno real (13/13 ambos) |
-| F | Suite eval-based (patrón `test_rag_eval.py`) | ⏳ Pendiente — mide calidad real de las decisiones del LLM, no solo control de flujo |
+| F | Suite eval-based (patrón `test_rag_eval.py`) | ✅ Completo — 92% entrada / 75% salida, thresholds calibrados con datos reales |
 | G | `computo.md` (costo Ollama local vs HF Inference, con y sin reintentos) + `LEARNINGS.md` con intentos de jailbreak probados a mano | ⏳ Pendiente |
 
 ---
