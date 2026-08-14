@@ -21,7 +21,10 @@ agendamos una charla directamente por WhatsApp.
 Preguntas frecuentes sobre esta página: qué es esto, de qué trata esta página,
 qué puedo preguntar, cómo funciona, qué es un RAG, quién sos, qué hacés,
 para qué sirve esto, qué información tenés, cómo agendo una reunión,
-cómo me contacto, cómo funciona el sistema, qué proyectos tenés acá.
+cómo me contacto, cómo funciona el sistema, qué proyectos tenés acá,
+info sobre qué tenés, qué sabés, sobre qué podés hablar, qué temas manejás,
+qué me podés contar, qué cubre este sistema, de qué podés hablarme,
+qué contenido tenés, sobre qué temas respondés.
 
 ---
 
