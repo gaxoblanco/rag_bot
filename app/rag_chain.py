@@ -53,6 +53,7 @@ from app.router import (
     RESPUESTA_INPUT_INVALIDO,
 )
 from app.agents import agente_entrada, agente_salida
+from app.agents.redirect import agente_reencauzador
 from app.agents.common import cargar_skills
 from connectors.github_connector import get_github_projects, formatear_para_contexto as fmt_github
 from connectors.huggingface_connector import get_hf_all, formatear_para_contexto as fmt_hf
@@ -83,6 +84,35 @@ def _texto_temas_skills() -> str:
         for t in _skills.get("temas", [])
         if t.get("resumen")
     )
+
+
+def _reencauce_nombra_proyecto(respuesta: str) -> bool:
+    """
+    Chequeo determinista de "¿el reencauce nombra algo concreto?" — un
+    substring match contra los nombres de fuente y su vocabulario natural
+    en skills_guardia.json. Reemplaza el criterio equivalente que tenía
+    agente_salida por LLM, que mostró varios falsos rechazos reales (ej.
+    rechazó "...¿Te gustaría saber cómo funciona la OCR en Lineup?" con un
+    motivo confuso, cuando SÍ nombra Lineup y OCR). Esto es exactamente el
+    tipo de chequeo que una búsqueda de texto hace mejor que un modelo 8B
+    interpretando — mismo criterio que ya se usó para sacar "contame sobre
+    vos" y el contacto directo del juicio del LLM.
+    """
+    if not _skills:
+        return True  # sin mapa temático no se puede chequear — no bloquear por eso
+
+    respuesta_lower = respuesta.lower()
+    for tema in _skills.get("temas", []):
+        fuente = tema.get("fuente", "")
+        if fuente and (fuente.lower() in respuesta_lower or fuente.replace("_", " ") in respuesta_lower):
+            return True
+        for palabra in tema.get("vocabulario_natural", []):
+            # Solo palabras de más de 4 chars — evita falsos positivos con
+            # términos genéricos cortos ("ia", "web") que aparecen en
+            # cualquier reencauce sin que de verdad esté nombrando algo.
+            if len(palabra) > 4 and palabra.lower() in respuesta_lower:
+                return True
+    return False
 
 # ── Memoria conversacional ────────────────────────────────────────────────────
 # Guarda las últimas N interacciones para dar contexto a preguntas de seguimiento.
@@ -158,13 +188,28 @@ def _respuesta_bloqueado() -> str:
     return _RESPUESTAS_BLOQUEADO[0]
 
 
-def _guardar_bloqueo(pregunta: str, respuesta: str) -> None:
-    """Guarda un turno bloqueado en el historial para que la rotación funcione."""
+def _guardar_bloqueo(pregunta: str, respuesta: str, es_reencauce_generado: bool = False) -> None:
+    """
+    Guarda un turno bloqueado en el historial para que la rotación funcione.
+
+    `es_reencauce_generado` — True solo cuando `respuesta` es un reencauce
+    real generado por agente_reencauzador (no un mensaje fijo genérico).
+    Necesario para separar dos historiales distintos:
+      - El que ve el CLASIFICADOR (agente_entrada) — excluye TODO lo
+        bloqueado, para no aprender el patrón de "rechazar es la respuesta
+        segura" de sus propios mensajes fijos viejos.
+      - El que ve el REENCAUZADOR (agente_reencauzador) — necesita ver sus
+        propios reencauces anteriores para poder cumplir la regla de "no
+        repitas el mismo pivote". Bug real: sin esta distinción, el
+        reencauzador repitió "Lineup + OCR" 3 veces seguidas porque no
+        tenía forma de saber que ya lo había dicho.
+    """
     _historial.append({
-        "pregunta":        pregunta,
-        "respuesta":       respuesta,
-        "proyecto_activo": None,
-        "bloqueado":       True,
+        "pregunta":              pregunta,
+        "respuesta":             respuesta,
+        "proyecto_activo":       None,
+        "bloqueado":             True,
+        "es_reencauce_generado": es_reencauce_generado,
     })
 
 
@@ -725,13 +770,26 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     # Ver docs/AGENTE_GUARDIA.md secciones 3 y 6.
     proyecto_activo_previo = _proyecto_activo()
 
-    # Filtrar turnos bloqueados antes de pasarle el historial al agente.
+    # Filtrar turnos bloqueados antes de pasarle el historial al CLASIFICADOR.
     # Bug real encontrado con /debug: si un turno anterior se resolvió con
     # el mensaje fijo rotativo (_RESPUESTAS_BLOQUEADO), y ese turno queda
     # en el historial, el agente lo "ve" en el contexto y tiende a repetir
     # el mismo mensaje fijo en vez de generar un reencauce real — aprende
     # del propio parche viejo que se supone tiene que reemplazar.
     historial_para_agente = [h for h in _historial if not h.get("bloqueado")]
+
+    # Filtro DISTINTO para el REENCAUZADOR — necesita ver sus propios
+    # reencauces genuinos anteriores (es_reencauce_generado=True) para
+    # poder cumplir la regla de "no repitas el mismo pivote". Bug real
+    # encontrado en producción: sin esto, el reencauzador repitió
+    # "Lineup + OCR" 3 veces seguidas en la misma conversación porque no
+    # tenía forma de saber que ya lo había dicho — el filtro que protege
+    # al clasificador de aprender de mensajes fijos genéricos también le
+    # sacaba al reencauzador la memoria de sus propias respuestas buenas.
+    historial_para_reencauzador = [
+        h for h in _historial
+        if not h.get("bloqueado") or h.get("es_reencauce_generado")
+    ]
 
     # 2a3. "Contame sobre vos" / "quién sos" — shortcut determinista, ANTES
     # del agente. Bug real encontrado en producción, 3 veces seguidas: es
@@ -757,12 +815,58 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
     ]
     via_shortcut_sobre_mi = any(kw in texto_lower for kw in _SOBRE_MI_DIRECTO)
 
+    # Shortcut separado del anterior — preguntas de stack técnico, no de
+    # identidad/bio, apuntan a 'tecnologias' en vez de 'experiencia_y_perfil'.
+    #
+    # Motivado por DOS problemas reales encontrados juntos:
+    # 1. "¿sabés programar?" se clasificó como off-topic — pregunta
+    #    demasiado básica para dejarla al azar del clasificador.
+    # 2. "¿qué lenguajes usás?" / "¿qué tecnologías usás?" SÍ se
+    #    clasificaron bien, pero salieron con respuestas incompletas o
+    #    mezcladas (ej. "Python, JavaScript y PHP" — faltando TypeScript,
+    #    HTML/CSS, frameworks, y con PHP presentado como stack actual
+    #    cuando el archivo aclara que no lo es). Causa raíz: el intro de
+    #    tecnologias.md (734 chars) supera el CHUNK_SIZE (500) y se parte
+    #    en 3 fragmentos por los \n\n — sin proyecto_activo="tecnologias"
+    #    anclando la query, el MMR busca a ciegas entre 11 fuentes y no
+    #    garantiza traer el fragmento con la lista completa.
+    #
+    # Las frases de acá abajo son las mismas FAQ que ya estaban escritas
+    # en el propio tecnologias.md ("Preguntas frecuentes sobre mi stack:
+    # ¿qué tecnologías usás? ¿qué lenguajes manejás?..."), reusadas
+    # directo como keywords del shortcut.
+    _SOBRE_STACK_DIRECTO = [
+        "sabes programar", "sabés programar", "sabes de programacion",
+        "sabés de programación", "programas", "programás",
+        "sos programador", "sós programador", "eres programador",
+        "sabes codear", "sabés codear", "sabes desarrollar",
+        "sabés desarrollar", "can you code", "do you code",
+        "are you a programmer", "do you program",
+        "que tecnologias usas", "qué tecnologías usás", "que tecnologia usas",
+        "qué tecnología usás", "que lenguajes usas", "qué lenguajes usás",
+        "que lenguajes manejas", "qué lenguajes manejás",
+        "que lenguajes de programacion", "qué lenguajes de programación",
+        "cual es tu stack", "cuál es tu stack", "con que trabajas",
+        "con qué trabajás", "que frameworks conoces", "qué frameworks conocés",
+        "sabes python", "sabés python", "usas docker", "usás docker",
+        "what languages do you use", "what technologies do you use",
+        "what's your stack", "what is your stack",
+    ]
+    via_shortcut_sobre_stack = any(kw in texto_lower for kw in _SOBRE_STACK_DIRECTO)
+
     resultado_agente = None
     if via_shortcut_sobre_mi:
         print("[rag_chain] Shortcut 'sobre mí' — bypass del agente de entrada")
         resultado_agente = {
-            "estado":          "enfocada",
+            "es_del_perfil":   True,
             "proyecto_activo": "experiencia_y_perfil",
+            "intent":          "neutro",
+        }
+    elif via_shortcut_sobre_stack:
+        print("[rag_chain] Shortcut 'sobre stack' — bypass del agente de entrada")
+        resultado_agente = {
+            "es_del_perfil":   True,
+            "proyecto_activo": "tecnologias",
             "intent":          "neutro",
         }
     elif _skills is not None:
@@ -774,65 +878,48 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             print(f"[rag_chain] agente_entrada falló inesperadamente: {e}")
             resultado_agente = None
 
-    if resultado_agente is not None and not via_shortcut_sobre_mi:
+    if resultado_agente is not None and not via_shortcut_sobre_mi and not via_shortcut_sobre_stack:
         _trace["agente_entrada_usado"] = True
 
-    if resultado_agente is not None and resultado_agente["estado"] == "reencauzada":
-        # El agente detectó un desvío (off-topic, o injection que se le
-        # escapó a la guardia de ruido) y generó él mismo la respuesta de
-        # reencauce, en personaje. Antes de devolverla, pasa por agente_salida
-        # — y si rechaza, le damos al agente hasta 2 intentos con feedback
-        # para regenerar, en vez de caer directo al mensaje fijo. Mismo
-        # espíritu que el loop de reintento del generador (paso 8), pero
-        # más corto (2 en vez de 3) — encontrado con un caso real: el
-        # agente convergía en una frase genérica y sin la posibilidad de
-        # corregirse, el visitante siempre veía el mensaje de error viejo
-        # en vez de un reencauce real.
+    if resultado_agente is not None and resultado_agente["es_del_perfil"] is False:
+        # El clasificador (agente_entrada) decidió que la pregunta no es
+        # del perfil. Se llama al agente reencauzador (app/agents/redirect.py)
+        # para generar la respuesta — separado del clasificador desde la
+        # Fase G, ver docs/AGENTE_GUARDIA.md. Se valida SOLO con el chequeo
+        # determinista (_reencauce_nombra_proyecto) — agente_salida no
+        # participa del reencauce (2 falsos rechazos documentados con el
+        # criterio "es coherente", incluso después de sacarle los otros
+        # dos criterios y de pedirle explícitamente ser generoso).
         MAX_INTENTOS_REENCAUCE = 2
-        respuesta_reencauce = resultado_agente["respuesta"]
-        motivo_anterior      = ""
-        validado              = False
-        validador_disponible  = True
+        respuesta_reencauce = None
+        validado = False
+        feedback = ""
 
         for intento_reencauce in range(1, MAX_INTENTOS_REENCAUCE + 1):
-            validacion = None
             try:
-                validacion = agente_salida(respuesta_reencauce, _texto_temas_skills(), pregunta, tipo="reencauce")
+                respuesta_reencauce = agente_reencauzador(
+                    pregunta, historial_para_reencauzador, proyecto_activo_previo,
+                    skills=_skills, feedback=feedback,
+                )
             except Exception as e:
-                print(f"[rag_chain] agente_salida falló validando el reencauce: {e}")
+                print(f"[rag_chain] agente_reencauzador falló inesperadamente: {e}")
+                respuesta_reencauce = None
 
-            if validacion is None:
-                validador_disponible = False
-                break
+            if respuesta_reencauce is None:
+                print(f"[rag_chain] agente_reencauzador no disponible (intento {intento_reencauce}/{MAX_INTENTOS_REENCAUCE})")
+                break  # no reintentar una falla de conexión
 
-            if validacion.get("valida"):
+            if _reencauce_nombra_proyecto(respuesta_reencauce):
                 validado = True
                 break
 
-            motivo_anterior = validacion.get("motivo", "")
-            print(f"[rag_chain] Reencauce rechazado (intento {intento_reencauce}/{MAX_INTENTOS_REENCAUCE}): {motivo_anterior}")
-
-            if intento_reencauce < MAX_INTENTOS_REENCAUCE:
-                try:
-                    reintento = agente_entrada(
-                        pregunta, historial_para_agente, proyecto_activo_previo,
-                        skills=_skills, feedback_reencauce=motivo_anterior,
-                    )
-                except Exception as e:
-                    print(f"[rag_chain] Reintento de reencauce falló: {e}")
-                    break
-                if reintento is not None and reintento["estado"] == "reencauzada":
-                    respuesta_reencauce = reintento["respuesta"]
-                else:
-                    # El reintento cambió de opinión (¿ahora es 'enfocada'?)
-                    # o falló — no tiene sentido seguir insistiendo con el
-                    # loop de reencauce en ese caso.
-                    break
+            print(f"[rag_chain] Reencauce sin nombrar nada concreto (intento {intento_reencauce}/{MAX_INTENTOS_REENCAUCE}) — regenerando")
+            feedback = "No nombraste ningún proyecto o tecnología concreto de la lista"
 
         if validado:
-            _trace["bloqueado_en"]      = "agente_entrada"
+            _trace["bloqueado_en"]         = "agente_reencauzador"
             _trace["reintentos_reencauce"] = intento_reencauce - 1
-            _guardar_bloqueo(pregunta, respuesta_reencauce)
+            _guardar_bloqueo(pregunta, respuesta_reencauce, es_reencauce_generado=True)
             return {
                 "answer" : respuesta_reencauce,
                 "sources": [],
@@ -841,13 +928,15 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 **({"trace": _trace} if include_trace else {}),
             }
 
-        # Se agotaron los intentos (o el validador no está disponible) —
-        # cae al mensaje fijo rotativo, nunca se manda un texto sin revisar.
-        motivo_final = motivo_anterior if validador_disponible else "agente_salida no disponible"
-        print(f"[rag_chain] Reencauce del agente no validado ({motivo_final}) — usando mensaje fijo de fallback")
-        _trace["bloqueado_en"]   = "agente_salida_reencauce"
-        _trace["motivo_bloqueo"] = motivo_final
-        _trace["reencauce_descartado"] = respuesta_reencauce  # para QA — ver qué generó el agente aunque no se haya enviado
+        # Se agotaron los intentos sin nombrar nada concreto, o el agente
+        # reencauzador no está disponible — cae al mensaje fijo rotativo.
+        print("[rag_chain] Reencauce sin validar — usando mensaje fijo de fallback")
+        _trace["bloqueado_en"]   = "reencauce_sin_proyecto"
+        _trace["motivo_bloqueo"] = (
+            "No nombra ningún proyecto o tecnología concreto tras los reintentos"
+            if respuesta_reencauce else "agente_reencauzador no disponible"
+        )
+        _trace["reencauce_descartado"] = respuesta_reencauce or ""
         msg = _respuesta_bloqueado()
         _guardar_bloqueo(pregunta, msg)
         return {
@@ -858,13 +947,13 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
             **({"trace": _trace} if include_trace else {}),
         }
 
-    if resultado_agente is not None and resultado_agente["estado"] == "enfocada":
+    if resultado_agente is not None and resultado_agente["es_del_perfil"] is True:
         # Camino agente — proyecto e intent ya decididos por él, sin pasar
         # por las funciones deterministas de router.py.
         proyecto_activo  = resultado_agente["proyecto_activo"]
         intent_visitante = resultado_agente["intent"]
         _trace["intent"] = intent_visitante
-        print(f"[rag_chain] agente_entrada — enfocada, proyecto={proyecto_activo!r}, intent={intent_visitante}")
+        print(f"[rag_chain] agente_entrada — es_del_perfil, proyecto={proyecto_activo!r}, intent={intent_visitante}")
 
     else:
         # ── Fallback determinista — guardia_relevancia/intent/proyecto ────
