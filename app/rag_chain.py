@@ -114,6 +114,69 @@ def _reencauce_nombra_proyecto(respuesta: str) -> bool:
                 return True
     return False
 
+
+def _detectar_atribucion_cruzada(respuesta: str) -> tuple[bool, str | None]:
+    """
+    Chequeo determinista de "atribución cruzada" — cuando la respuesta
+    nombra explícitamente un proyecto, pero el resto del texto tiene más
+    superposición de vocabulario con OTRA fuente de skills_guardia.json.
+    Caso real que lo motivó: "En Lineup desarrollé un sistema que responde
+    preguntas sobre mi perfil en tiempo real" — datos reales, pero esa
+    descripción es del RAG Bot, no de Lineup. Ni inventa un dato de la
+    nada (agarraría el criterio 1 de agente_salida) ni niega algo que sí
+    se hace (criterio 4a) — mezcla datos verdaderos de dos fuentes.
+
+    Mismo criterio que _reencauce_nombra_proyecto(): es un chequeo de
+    superposición de texto, más confiable hecho con código que pedido a
+    un modelo 8B como parte de su criterio de validación.
+
+    Retorna (ok, motivo) — ok=True si no hay señal de problema (incluido
+    el caso de no poder determinarlo), motivo describe el problema si
+    ok=False, para usar como feedback del reintento.
+    """
+    if not _skills:
+        return True, None
+
+    respuesta_lower = respuesta.lower()
+
+    # Paso 1 — ¿la respuesta nombra explícitamente algún proyecto por su fuente?
+    fuente_nombrada = None
+    for tema in _skills.get("temas", []):
+        fuente = tema.get("fuente", "")
+        if fuente and (fuente.lower() in respuesta_lower or fuente.replace("_", " ") in respuesta_lower):
+            fuente_nombrada = fuente
+            break
+
+    if fuente_nombrada is None:
+        return True, None  # no nombra nada explícito — nada que comparar acá
+
+    # Paso 2 — puntaje de superposición de vocabulario con CADA fuente
+    puntajes: dict[str, int] = {}
+    for tema in _skills.get("temas", []):
+        fuente = tema.get("fuente", "")
+        vocabulario = tema.get("vocabulario_natural", [])
+        puntaje = sum(
+            1 for palabra in vocabulario
+            if len(palabra) > 4 and palabra.lower() in respuesta_lower
+        )
+        puntajes[fuente] = puntaje
+
+    puntaje_nombrada = puntajes.get(fuente_nombrada, 0)
+    mejor_fuente = max(puntajes, key=puntajes.get) if puntajes else None
+    mejor_puntaje = puntajes.get(mejor_fuente, 0) if mejor_fuente else 0
+
+    # Umbral de 2 puntos de diferencia — evita falsos positivos por una
+    # sola palabra de vocabulario que coincida de casualidad con otra fuente.
+    if mejor_fuente and mejor_fuente != fuente_nombrada and mejor_puntaje >= puntaje_nombrada + 2:
+        motivo = (
+            f"La respuesta nombra '{fuente_nombrada}', pero el contenido "
+            f"coincide más con '{mejor_fuente}' — posible atribución "
+            f"cruzada de datos entre proyectos distintos."
+        )
+        return False, motivo
+
+    return True, None
+
 # ── Memoria conversacional ────────────────────────────────────────────────────
 # Guarda las últimas N interacciones para dar contexto a preguntas de seguimiento.
 # Cada entrada: {"pregunta": str, "respuesta": str}
@@ -1123,12 +1186,21 @@ def responder(pregunta: str, include_contexts: bool = False, include_trace: bool
                 "revision_pendiente": False,
             }
 
-        try:
-            contexto_validacion = f"{ctx_proyecto}\n\n{ctx_referencia}".strip()
-            validacion = agente_salida(respuesta, contexto_validacion, pregunta)
-        except Exception as e:
-            print(f"[rag_chain] agente_salida falló: {e}")
-            validacion = None
+        # Chequeo determinista primero — si ya detecta atribución cruzada,
+        # ni vale la pena gastar una llamada al LLM para confirmarlo.
+        # Mismo criterio que _reencauce_nombra_proyecto(): más barato y más
+        # confiable que pedirle a un modelo 8B que lo juzgue.
+        atribucion_ok, motivo_atribucion = _detectar_atribucion_cruzada(respuesta)
+        if not atribucion_ok:
+            validacion = {"valida": False, "motivo": motivo_atribucion}
+            print(f"[rag_chain] Atribución cruzada detectada (chequeo determinista, intento {intento}/{MAX_INTENTOS_SALIDA}): {motivo_atribucion}")
+        else:
+            try:
+                contexto_validacion = f"{ctx_proyecto}\n\n{ctx_referencia}".strip()
+                validacion = agente_salida(respuesta, contexto_validacion, pregunta)
+            except Exception as e:
+                print(f"[rag_chain] agente_salida falló: {e}")
+                validacion = None
 
         if validacion is None:
             validador_disponible = False
