@@ -197,6 +197,45 @@ def test_reencauzada_regenera_con_feedback_hasta_nombrar_proyecto():
         assert llamadas[1] != ""              # 2do intento con feedback real
 
 
+def test_reencauzador_ve_sus_propios_reencauces_pero_no_rechazos_genericos():
+    """
+    Bug real encontrado en producción: el reencauzador repitió "Lineup +
+    OCR" 3 veces seguidas en la misma conversación — el filtro de
+    historial que protege al clasificador de aprender de rechazos
+    genéricos viejos también le sacaba al reencauzador la memoria de sus
+    propios reencauces buenos, así que la regla de "no repitas el mismo
+    pivote" no tenía con qué compararse.
+    """
+    # Un reencauce GENUINO anterior — el reencauzador tiene que verlo
+    rag_chain._historial.append({
+        "pregunta": "pregunta off-topic anterior",
+        "respuesta": "No hablo de eso, pero contame de Lineup si te interesa.",
+        "proyecto_activo": None,
+        "bloqueado": True,
+        "es_reencauce_generado": True,
+    })
+    # Un rechazo GENÉRICO viejo — tiene que seguir filtrado, mismo criterio de siempre
+    rag_chain._historial.append({
+        "pregunta": "otra pregunta off-topic",
+        "respuesta": "Solo puedo responder preguntas sobre Gastón y su perfil profesional.",
+        "proyecto_activo": None,
+        "bloqueado": True,
+        "es_reencauce_generado": False,
+    })
+
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada, \
+         patch.object(rag_chain, "agente_reencauzador", return_value="No es mi tema, pero te cuento de otra cosa.") as mock_reencauzador:
+        mock_entrada.return_value = {"es_del_perfil": False}
+
+        rag_chain.responder("otra pregunta random")
+
+        historial_recibido = mock_reencauzador.call_args[0][1]  # segundo arg posicional
+        preguntas_vistas = [h["pregunta"] for h in historial_recibido]
+        assert "pregunta off-topic anterior" in preguntas_vistas    # reencauce genuino SÍ visible
+        assert "otra pregunta off-topic" not in preguntas_vistas    # rechazo genérico sigue filtrado
+
+
+
 def test_reencauzador_caido_cae_directo_a_mensaje_fijo_sin_reintentar():
     """Si agente_reencauzador devuelve None (falla de conexión), no tiene
     sentido reintentar — cae directo al mensaje fijo."""
@@ -341,6 +380,50 @@ def test_loop_reintento_valida_al_segundo_intento():
         assert resultado["revision_pendiente"] is False
         assert "CORRECCIÓN REQUERIDA" in llamadas_generador[1]  # el 2do intento recibió feedback
         assert "CORRECCIÓN REQUERIDA" not in llamadas_generador[0]  # el 1ro no
+
+
+def test_deteccion_atribucion_cruzada_evita_llamar_llm():
+    """
+    Caso real encontrado en producción: el generador atribuyó a Lineup una
+    descripción real del rag_bot ("responde preguntas sobre mi perfil en
+    tiempo real"). El chequeo determinista tiene que detectarlo SIN llamar
+    a agente_salida en el intento con el problema, y el reintento con
+    feedback tiene que corregirlo.
+    """
+    skills_rico = {
+        "temas": [
+            {"fuente": "lineup", "resumen": "App de pósters.",
+             "vocabulario_natural": ["OCR", "Spotify", "playlist", "festival", "poster"]},
+            {"fuente": "rag_bot", "resumen": "Sistema RAG.",
+             "vocabulario_natural": ["perfil profesional", "tiempo real", "lenguaje natural", "knowledge base"]},
+        ]
+    }
+    llamadas_generador = []
+    llamadas_validador  = []
+
+    def _generador_fake(ctx_proyecto, ctx_referencia, pregunta, historial_bloque, cta_bloque):
+        llamadas_generador.append(1)
+        if len(llamadas_generador) == 1:
+            return ("En Lineup desarrollé un sistema que responde preguntas "
+                     "sobre mi perfil profesional en tiempo real, con lenguaje natural.")
+        return "En Lineup uso OCR para leer el poster de un festival y generar un playlist en Spotify."
+
+    def _validador_fake(respuesta, contexto, pregunta):
+        llamadas_validador.append(1)
+        return {"valida": True}
+
+    with patch.object(rag_chain, "agente_entrada") as mock_entrada, \
+         patch.object(rag_chain, "agente_salida", side_effect=_validador_fake), \
+         patch.object(rag_chain, "_invocar_generador", side_effect=_generador_fake), \
+         patch.object(rag_chain, "_skills", skills_rico):
+        mock_entrada.return_value = {"es_del_perfil": True, "proyecto_activo": "lineup", "intent": "neutro"}
+
+        resultado = rag_chain.responder("¿qué sabés de ML?", include_trace=True)
+
+        assert len(llamadas_validador) == 1  # el intento con el problema NO llamó al LLM
+        assert "OCR" in resultado["answer"]
+        assert resultado["trace"]["reintentos_salida"] == 1
+
 
 
 def test_loop_reintento_agota_marca_revision_pendiente_y_loguea():

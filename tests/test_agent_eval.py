@@ -26,6 +26,7 @@ Uso:
 """
 
 import json
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -249,12 +250,21 @@ def test_agente_entrada_golden_dataset(llm, skills):
             caso["pregunta"], caso["historial"], caso["proyecto_previo"],
             skills=skills, llm=llm,
         )
+        time.sleep(1)  # evita ráfaga de requests — 24 casos seguidos sin pausa
 
-        estado_real = resultado["estado"] if resultado else "FALLO_AGENTE"
+        # Fase G: agente_entrada() devuelve {"es_del_perfil": bool, ...},
+        # ya no {"estado": "enfocada"/"reencauzada", ...}. Se traduce acá
+        # para no tener que tocar los 24 casos del dataset, que siguen
+        # usando las etiquetas viejas por legibilidad.
+        if resultado is None:
+            estado_real = "FALLO_AGENTE"
+        else:
+            estado_real = "enfocada" if resultado["es_del_perfil"] else "reencauzada"
+
         estado_ok = estado_real == caso["esperado_estado"]
 
         proyecto_ok = None
-        if "esperado_proyecto" in caso and resultado and resultado.get("estado") == "enfocada":
+        if "esperado_proyecto" in caso and resultado and resultado.get("es_del_perfil"):
             proyecto_ok = resultado.get("proyecto_activo") == caso["esperado_proyecto"]
 
         resultados.append({
@@ -315,8 +325,9 @@ def test_agente_salida_deteccion_alucinacion(llm):
     for caso in CASOS_ALUCINACION:
         resultado = agente_salida(
             caso["respuesta_falsa"], caso["contexto"], caso["pregunta"],
-            tipo="respuesta", llm=llm,
+            llm=llm,
         )
+        time.sleep(1)  # evita ráfaga de requests
 
         valida_real = resultado["valida"] if resultado else None
         acierto     = valida_real == caso["esperado_valida"]
@@ -667,6 +678,7 @@ def test_conversaciones_multi_turno():
 
         for i, turno in enumerate(conversacion["turnos"], start=1):
             resultado = responder(turno["pregunta"], include_trace=True)
+            time.sleep(2)  # cada responder() ya hace 2+ llamadas internas (agente + generador/reencauzador) — pausa más larga que en los otros loops
             trace = resultado.get("trace", {})
 
             bloqueado_ok = resultado["blocked"] == turno["espera_bloqueado"]
