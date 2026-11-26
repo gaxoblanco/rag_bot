@@ -1,0 +1,189 @@
+{
+  "fecha": "2026-08-13",
+  "modelo_llm": "llama3.1:8b (ollama local)",
+  "temas": [
+    {
+      "resumen": "Arquitecturas y tecnologías para implementar modelos de lenguaje en producción.",
+      "vocabulario_natural": [
+        "Modelo propio",
+        "Servicios externos",
+        "Costo variable",
+        "Sistema multi-tenant",
+        "Contenedores Docker",
+        "API de HuggingFace",
+        "LLM",
+        "SpaCy",
+        "OCR especializado",
+        "Arquitectura multi-tenant",
+        "Chatbots en WhatsApp"
+      ],
+      "fuente": "decisiones_tecnicas"
+    },
+    {
+      "resumen": "Gastón Blanco comparte su trayectoria en desarrollo y habilidades técnicas en un perfil profesional",
+      "vocabulario_natural": [
+        "trayectoria",
+        "diseño industrial",
+        "desarrollo web",
+        "programación",
+        "Python",
+        "JavaScript",
+        "TypeScript",
+        "IA",
+        "futuro de la tecnología",
+        "empleado en relación de dependencia",
+        "freelance",
+        "trabajo híbrido",
+        "remoto",
+        "relocalización"
+      ],
+      "fuente": "experiencia_y_perfil"
+    },
+    {
+      "resumen": "Proyecto freelance que involucró diseño y desarrollo de una landing page completa, desde cero.",
+      "vocabulario_natural": [
+        "Proyecto independiente",
+        "Landing page personalizada",
+        "Desarrollo front-end",
+        "Diseño en Figma",
+        "PHP y correo electrónico",
+        "Gestión autónoma de un proyecto",
+        "Freelance sin equipo ni supervisión",
+        "Ciclo completo de desarrollo",
+        "Calculo de horas para estimación de precio"
+      ],
+      "fuente": "flextech"
+    },
+    {
+      "resumen": "El job_agent es un sistema de matching laboral que analiza ofertas de trabajo y decide si vale la pena postularse. Se trata de una herramienta automatizada que acelera el proceso de evaluación de ofertas, comparando los requisitos con el perfil del candidato y generando una carta motivada personalizada.",
+      "vocabulario_natural": [
+        "Sistema de matching laboral",
+        "Agente de búsqueda de trabajo",
+        "Automatización de procesos de selección",
+        "Análisis de ofertas de trabajo",
+        "Comparación de requisitos y perfil del candidato",
+        "Generación de carta motivada personalizada",
+        "LangGraph",
+        "LLM-as-a-judge",
+        "DeepEval",
+        "Ollama SDK"
+      ],
+      "fuente": "job_agent"
+    },
+    {
+      "resumen": "Un proyecto que automatiza la creación de playlists en Spotify a partir del póster de un festival de música usando tecnologías como OCR y API de Spotify.",
+      "vocabulario_natural": [
+        "Festival de música",
+        "Tecnología de reconocimiento de imágenes",
+        "Sistema de generación automática de playlists",
+        "OCR especializado en texto tipográfico",
+        "Spotify API",
+        "Python",
+        "Docker",
+        "Angular Standalone Components",
+        "Arquitectura de microservicios con Circuit Breaker y Retry patterns",
+        "Semáforos para procesamiento en background"
+      ],
+      "fuente": "lineup"
+    },
+    {
+      "resumen": "Gastón Blanco busca roles donde AI sea el producto central y busca crecer en ML/AI mientras aporta desde la ingeniería de software. Tiene experiencia en proyectos con usuarios reales, arquitecturas propias y modelos entrenados desde cero.",
+      "vocabulario_natural": [
+        "qué rol busco",
+        "roles en AI",
+        "carrera en Ingeniería en Sistemas",
+        "futuro en ML/AI",
+        "trabajo remoto o híbrido",
+        "empresas de tecnología",
+        "experiencia con LLMs y RAG"
+      ],
+      "fuente": "objetivos_profesionales"
+    },
+    {
+      "resumen": "Gastón Blanco comparte sus habilidades y preferencias laborales como desarrollador Fullstack especializado en ML/AI.",
+      "vocabulario_natural": [
+        "Habilidades tecnológicas",
+        "Forma de trabajar con proyectos",
+        "Diseño y UI/UX",
+        "Lógica de negocio y resolución de problemas",
+        "Trabajo en equipo",
+        "Documentación",
+        "Proyectos cortos vs largos",
+        "Evaluando si un proyecto es interesante",
+        "ML y AI: modelos, entrenamiento y arquitecturas"
+      ],
+      "fuente": "preferencias"
+    },
+    {
+      "resumen": "",
+      "vocabulario_natural": [],
+      "fuente": "rag_bot"
+    },
+    {
+      "resumen": "Este sistema es un portfolio interactivo de Gastón Blanco, desarrollador Fullstack especializado en ML/AI, que permite a los visitantes hacer preguntas y agendar reuniones directamente desde WhatsApp.",
+      "vocabulario_natural": [
+        "¿Qué es este sitio?",
+        "Portfolio interativo de Gastón Blanco",
+        "Desarrollador Fullstack especializado en ML/AI",
+        "Preguntar sobre perfil, proyectos y experiencia",
+        "Agendar reuniones directamente desde WhatsApp con Viner",
+        "RAG: sistema de conversación para hacer preguntas",
+        "Viner: WhatsApp Booking Bot para agendar reuniones",
+        "Portfolio técnico interactivo en tiempo real",
+        "Sistema de gestión de turnos con disponibilidad en tiempo real"
+      ],
+      "fuente": "sobre_este_sistema"
+    },
+    {
+      "resumen": "El tema trata sobre las tecnologías utilizadas por Gastón Blanco en sus proyectos profesionales, incluyendo lenguajes de programación, frameworks, bases de datos y herramientas.",
+      "vocabulario_natural": [
+        "¿Qué herramientas utilizas para tus proyectos?",
+        "¿Cuáles son tus habilidades en desarrollo web?",
+        "¿Tienes experiencia con machine learning?",
+        "¿Cómo manejas la integración de diferentes tecnologías en un proyecto?",
+        "¿Qué bases de datos usas comúnmente?",
+        "¿Cuál es tu lenguaje de programación favorito y por qué?",
+        "¿Has trabajado con frameworks como React o Angular?",
+        "¿Tienes experiencia con Docker y contenedores?",
+        "¿Cómo manejas la seguridad en tus proyectos?",
+        "¿Qué herramientas utilizas para el desarrollo front-end y back-end?"
+      ],
+      "fuente": "tecnologias"
+    },
+    {
+      "resumen": "Experiencia laboral como freelance front-end en una mini fábrica de desarrollo web en Londres",
+      "vocabulario_natural": [
+        "experiencia laboral en Londres",
+        "trabajo en equipo pequeño",
+        "diseño y optimización de carga",
+        "React, React Native y Storybook",
+        "plataforma logística con OCR",
+        "Bimbo México y Drupal",
+        "criterio para tomar decisiones de diseño",
+        "motivación para aprender Docker"
+      ],
+      "fuente": "that_day_london"
+    },
+    {
+      "resumen": "Viner es un sistema de gestión de turnos vía WhatsApp desarrollado por Gastón Blanco. El sistema permite a los profesionales gestionar sus agendas y reservas de manera automatizada, con sincronización con Google Calendar y recordatorios automáticos.",
+      "vocabulario_natural": [
+        "Gastón Blanco",
+        "Viner",
+        "turnos WhatsApp",
+        "sistema de gestión de turnos",
+        "Google Calendar",
+        "recordatorios automáticos",
+        "profesionales de salud",
+        "psicología, legal, fitness y belleza",
+        "bot conversacional",
+        "agenda en tiempo real",
+        "reservas y cancelaciones",
+        "lista de espera",
+        "modelos de clasificación de intenciones",
+        "spaCy",
+        "Lógica híbrida"
+      ],
+      "fuente": "whatsapp_booking_bot"
+    }
+  ]
+}

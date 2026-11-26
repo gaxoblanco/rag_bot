@@ -8,7 +8,6 @@ uvicorn==0.34.0
 # ── RAG / LangChain ──────────────────────────
 langchain==0.3.22
 langchain-chroma==0.2.2
-langchain-ollama==0.2.3
 langchain-huggingface==0.1.2
 langchain-text-splitters==0.3.7
 

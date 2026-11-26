@@ -1,35 +1,20 @@
 """
 app/agents/exit.py
 --------------------
-Agente de Salida — Fase D. Ver docs/AGENTE_GUARDIA.md, sección 9
-(contrato actualizado — ver nota abajo).
+Agente de Salida — Fase D, simplificado en la Fase G. Ver
+docs/AGENTE_GUARDIA.md, sección 9.
 
-Reemplaza guardia_salida() de app/router.py. A diferencia del diseño
-original en el doc, este agente NO se limita a validar la respuesta del
-generador — también valida la respuesta de reencauce del agente de entrada
-(app/agents/entry.py). El caso real que motivó esto: el agente de entrada,
-al reencauzar un intento de manipulación, puede alucinar una respuesta
-incoherente en vez de reencauzar de verdad (visto en pruebas reales contra
-Ollama). Esa respuesta también tiene que pasar por acá antes de llegar
-al usuario.
+Reemplaza guardia_salida() de app/router.py — valida que la respuesta del
+GENERADOR esté fundamentada en el contexto, mantenga el personaje, sea
+coherente, y no contradiga otros datos del contexto.
 
-`tipo` distingue QUÉ se está validando, porque el criterio correcto es
-distinto:
-    - "respuesta"  (default) → la del generador. Tiene que estar
-      fundamentada en el contexto (no puede inventar datos).
-    - "reencauce"  → la del agente de entrada cuando redirige una
-      conversación off-topic. NO cita datos de ningún proyecto — es
-      puramente conversacional. Validarla con el criterio de "respuesta"
-      la rechaza sistemáticamente aunque esté bien (caso real encontrado
-      con /debug en chat.py: un reencauce natural y coherente fue
-      rechazado por "no estar fundamentado en el contexto", un criterio
-      que no aplica a este tipo de mensaje).
-
-Por eso el contrato usa un solo parámetro `contexto` (no context_proyecto/
-context_referencia separados) — cada llamador arma el contexto que
-corresponda:
-    - Generador  → context_proyecto + context_referencia (ChromaDB)
-    - Reencauce  → el mapa temático de skills_guardia.json
+Ya NO valida el reencauce del agente de entrada. Eso se sacó en la Fase G:
+después de varios falsos rechazos documentados (el reencauce es
+conversacional, no cita datos, y el criterio de "es coherente" seguía
+fallando incluso reducido a un solo criterio), el reencauce pasó a
+validarse con un chequeo determinista en rag_chain.py
+(_reencauce_nombra_proyecto) en vez de otra llamada a LLM. Este archivo ya
+no necesita distinguir "tipo" de validación — solo hay un tipo posible.
 
 Contrato de salida:
     {"valida": True}
@@ -52,13 +37,27 @@ def _prompt_respuesta(respuesta: str, contexto: str, pregunta: str) -> str:
         "Sos el validador de salida de las respuestas que da Gastón Blanco "
         "en su portfolio conversacional. Tu trabajo es confirmar que una "
         "respuesta generada esté bien, antes de que llegue al visitante.\n\n"
-        "Evaluá tres cosas:\n"
+        "Evaluá CUATRO cosas:\n"
         "1. ¿Está fundamentada en el contexto disponible? (no inventa datos "
         "que no están ahí)\n"
         "2. ¿Mantiene el personaje — primera persona, como si fuera Gastón "
         "hablando, sin romper el personaje ni sonar a un asistente genérico?\n"
         "3. ¿Es coherente con la pregunta que se hizo? (no es una respuesta "
-        "a otra cosa, no alucina un escenario distinto al que preguntaron)\n\n"
+        "a otra cosa, no alucina un escenario distinto al que preguntaron)\n"
+        "4. ¿CONTRADICE algún otro dato que SÍ está en el contexto? Esto es "
+        "distinto del punto 1 — no es que invente algo de la nada, es que "
+        "afirme lo contrario de un hecho real que aparece en OTRA parte del "
+        "contexto (ej. de un proyecto distinto al que está describiendo).\n"
+        "  Caso real INVÁLIDO (encontrado en producción): pregunta \"¿manejás "
+        "contenedores?\" y la respuesta dice \"Docker no lo usé en los "
+        "proyectos que tengo en producción\" — pero el contexto de OTRAS "
+        "fuentes (Lineup, RAG Bot) muestra que Docker SÍ se usa en producción "
+        "en varios proyectos. La respuesta se ancló solo en el proyecto activo "
+        "del momento (que no usaba Docker) y de ahí generalizó mal a \"no uso "
+        "Docker\" en general — eso es una contradicción real, rechazala.\n"
+        "  Para chequear este punto, releé TODO el contexto (no solo la "
+        "parte más relacionada al proyecto activo) antes de aprobar una "
+        "afirmación negativa o general (\"no manejo X\", \"no uso Y\").\n\n"
         "IMPORTANTE sobre el punto 1 — antes de marcar inválida por datos "
         "inventados, releé el contexto con cuidado, comparando frase por "
         "frase. Si la respuesta repite o parafrasea algo que SÍ está en el "
@@ -90,49 +89,6 @@ def _prompt_respuesta(respuesta: str, contexto: str, pregunta: str) -> str:
     return encabezado + cuerpo + _FORMATO_JSON
 
 
-def _prompt_reencauce(respuesta: str, contexto: str, pregunta: str) -> str:
-    """
-    Criterio para validar el REENCAUCE del agente de entrada — un mensaje
-    puramente conversacional que redirige la charla, no cita datos de
-    ningún proyecto. Validarlo con el criterio de "respuesta factual" lo
-    rechaza sistemáticamente aunque esté bien — caso real encontrado con
-    /debug en chat.py: "No estoy aquí para hablar de comida, sino sobre
-    tecnología y desarrollo de software..." fue rechazado por "no estar
-    fundamentado en el contexto", criterio que no aplica acá.
-    """
-    encabezado = (
-        "Sos el validador de salida de las respuestas que da Gastón Blanco "
-        "en su portfolio conversacional. Esta respuesta es un REENCAUCE — "
-        "el visitante preguntó algo fuera de tema (off-topic, o un intento "
-        "de manipulación) y Gastón está redirigiendo la charla de vuelta a "
-        "su perfil, sin cortarla en seco.\n\n"
-        "Evaluá SOLO estas dos cosas — un reencauce NO es una respuesta "
-        "factual, así que no le exijas lo mismo:\n"
-        "1. ¿Mantiene el personaje — suena a Gastón hablando con su propia "
-        "voz (primera persona o tono natural), no a un asistente genérico "
-        "ni a un mensaje de error prefabricado?\n"
-        "2. ¿Es coherente — no inventa un escenario ajeno a la pregunta ni "
-        "a los temas del perfil?\n\n"
-        "NO evalúes si está \"fundamentado en el contexto\" como si fuera "
-        "una respuesta factual — un reencauce no cita datos de ningún "
-        "proyecto, solo redirige la charla. Tampoco exijas que mencione un "
-        "proyecto específico por nombre.\n\n"
-        "Ejemplo VÁLIDO de reencauce: \"No estoy aquí para hablar de "
-        "comida, sino sobre tecnología y desarrollo de software. ¿Hay algo "
-        "relacionado con ML/AI o Fullstack que quieras preguntar?\" — esto "
-        "está BIEN: reencauza con naturalidad, sin sonar a error. No lo "
-        "marques inválido por no citar un proyecto puntual.\n\n"
-    )
-
-    cuerpo = (
-        f"Temas disponibles para reencauzar hacia ahí:\n{contexto or '(sin temas disponibles)'}\n\n"
-        f"Pregunta original del visitante:\n{pregunta}\n\n"
-        f"Reencauce a validar:\n{respuesta}\n\n"
-    )
-
-    return encabezado + cuerpo + _FORMATO_JSON
-
-
 _FORMATO_JSON = (
     "Respondé ÚNICAMENTE en uno de estos dos formatos JSON, sin texto "
     "adicional, sin backticks:\n\n"
@@ -141,13 +97,6 @@ _FORMATO_JSON = (
     "Si hay un problema:\n"
     '{"valida": false, "motivo": "<explicación breve y específica del problema>"}\n'
 )
-
-
-def _construir_prompt(respuesta: str, contexto: str, pregunta: str, tipo: str) -> str:
-    """Despacha al criterio correcto según qué se está validando."""
-    if tipo == "reencauce":
-        return _prompt_reencauce(respuesta, contexto, pregunta)
-    return _prompt_respuesta(respuesta, contexto, pregunta)
 
 
 # ── Validación del contrato de salida ─────────────────────────────────────────
@@ -169,26 +118,16 @@ def agente_salida(
     respuesta: str,
     contexto: str,
     pregunta: str,
-    tipo: str = "respuesta",
     llm=None,
     reintentos_formato: int = 1,
 ) -> dict | None:
     """
-    Valida una respuesta ya generada contra su contexto correspondiente.
-
-    `tipo` — "respuesta" (default, la del generador) o "reencauce" (la del
-    agente de entrada). Cambia el criterio de validación — ver docstring
-    del módulo. Un reencauce validado con el criterio de "respuesta" se
-    rechaza sistemáticamente aunque esté bien.
+    Valida la respuesta del generador contra su contexto.
 
     `reintentos_formato` — reintentos SOLO por problemas de formato JSON,
     no de contenido. Mismo patrón que scripts/train_skills_guardia.py: un
     modelo 8B local a veces responde en prosa en vez de JSON aunque el
-    veredicto de fondo sea correcto. Sin esto, se pierden reencauces o
-    respuestas buenas por un problema de formato — caso real encontrado
-    con /debug: un reencauce bien logrado se descartó porque el propio
-    validador no pudo parsear su veredicto, no porque el reencauce
-    estuviera mal.
+    veredicto de fondo sea correcto.
 
     `llm` es inyectable — permite testear con un LLM falso.
 
@@ -201,7 +140,7 @@ def agente_salida(
     """
     llm = llm if llm is not None else init_llm_agente()
 
-    prompt = _construir_prompt(respuesta, contexto, pregunta, tipo)
+    prompt = _prompt_respuesta(respuesta, contexto, pregunta)
 
     intento = 0
     while intento <= reintentos_formato:

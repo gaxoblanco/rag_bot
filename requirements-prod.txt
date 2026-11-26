@@ -1,0 +1,45 @@
+# gaston_rag — dependencias de PRODUCCIÓN
+# Generado desde requirements.txt eliminando:
+#   - torch (no se usa en código, dependencia transitiva innecesaria)
+#   - pytest, pytest-asyncio, httpx (solo para testing local)
+#
+# Para testing local usar: pip install -r requirements.txt
+# Para producción (Docker): pip install -r requirements-prod.txt
+#
+# Última revisión: Mayo 2026
+
+# ── API ──────────────────────────────────────
+fastapi==0.115.12
+uvicorn==0.34.0
+
+# ── RAG / LangChain ──────────────────────────
+langchain==0.3.22
+langchain-chroma==0.2.2
+langchain-huggingface==0.1.2
+langchain-text-splitters==0.3.7
+
+# ── Base vectorial ────────────────────────────
+chromadb==0.6.3
+
+# ── Conectores externos ───────────────────────
+requests==2.32.3
+huggingface-hub==0.30.2
+
+# ── Seguridad / Rate limiting ─────────────────
+slowapi==0.1.9
+
+# ── Configuración ─────────────────────────────
+python-dotenv==1.1.0
+
+# ── Dashboard ─────────────────────────────────
+python-multipart==0.0.20
+jinja2==3.1.6
+
+# ── EXCLUIDO: torch ───────────────────────────
+# langchain-huggingface lo pide como dependencia transitiva,
+# pero el proyecto usa:
+#   - HuggingFace Inference API (HTTP, no necesita torch local)
+#   - sentence-transformers via HuggingFaceEmbeddings (embeddings locales en la API)
+# Forzar exclusión en el pip install del Dockerfile:
+#   pip install --no-cache-dir -r requirements-prod.txt
+#   pip install --no-cache-dir torch==0.0.0 || true  ← stub vacío

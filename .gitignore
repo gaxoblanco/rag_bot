@@ -20,3 +20,5 @@ data/chroma/
 
 data/revision_pendiente.jsonl
 data/.ingest_state.json
+# Resultados de evaluación de agentes (se regeneran al correr los tests)
+data/agent_eval_results.json
