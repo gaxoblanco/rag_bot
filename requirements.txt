@@ -17,6 +17,7 @@ chromadb==0.6.3
 # ── Conectores externos ───────────────────────
 requests==2.32.3
 huggingface-hub==0.36.2   # <1.0 por transformers; LLM vía router OpenAI-compatible (base_url)
+numpy<2                   # torch==2.2.2 está compilado contra NumPy 1.x
 
 # ── Seguridad / Rate limiting ─────────────────
 slowapi==0.1.9
