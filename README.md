@@ -54,7 +54,7 @@ Response + conversational history update
 | Vector DB | ChromaDB 0.6.3 |
 | Orchestration | LangChain 0.3.22 |
 | Embeddings | nomic-embed-text via Ollama |
-| LLM (production) | Llama 3.1 8B via HuggingFace Inference API / Novita |
+| LLM (production) | Llama 3.1 8B via HuggingFace Inference Providers (`auto`) |
 | LLM (development) | llama3.1:8b via Ollama |
 | Connectors | GitHub GraphQL API, HuggingFace Hub |
 | Rate limiting | slowapi |
@@ -122,10 +122,16 @@ docker compose -f docker/docker-compose.yml exec api python scripts/ingest.py
 ## Environment variables
 
 ```env
-# LLM provider — "huggingface" | "ollama"
-MODEL_PROVIDER=huggingface
+# LLM provider — "openai" | "huggingface" | "ollama"
+MODEL_PROVIDER=openai
+LLM_API_KEY=gsk_...                            # Groq free tier: https://console.groq.com/keys
+LLM_BASE_URL=https://api.groq.com/openai/v1    # any OpenAI-compatible API (default: Groq)
+LLM_MODEL=qwen/qwen3.8-27b
+
+# Only when MODEL_PROVIDER=huggingface (requires HF Inference credits)
 HF_INFERENCE_MODEL=meta-llama/Llama-3.1-8B-Instruct
 HF_TOKEN=hf_...
+HF_PROVIDER=auto        # or pin one: groq, deepinfra... or fastest/cheapest
 
 # External connectors
 GITHUB_TOKEN=github_...
@@ -183,7 +189,10 @@ curl -X POST http://localhost:8080/ask \
 ## Switching LLM provider
 
 ```env
-# Production — HuggingFace Inference API (no GPU needed)
+# Production — Groq or any OpenAI-compatible API (free tier, no GPU needed)
+MODEL_PROVIDER=openai
+
+# Production — HuggingFace Inference Providers (paid credits)
 MODEL_PROVIDER=huggingface
 
 # Development — local Ollama (requires GPU)

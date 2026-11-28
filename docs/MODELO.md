@@ -18,31 +18,56 @@
 
 ## 1. Nodo de modelo
 
-**Provider actual: HuggingFace Inference API (Novita)**
+**Provider actual: Groq vía API OpenAI-compatible (`MODEL_PROVIDER=openai`, modelo `qwen/qwen3.8-27b`)**
 
 El nodo de modelo es intercambiable via variable de entorno `MODEL_PROVIDER`.
 
 | Provider | Modelo | Cuándo usar |
 |---|---|---|
-| `huggingface` (activo) | `meta-llama/Llama-3.1-8B-Instruct` | Producción — sin VRAM, ~2s respuesta |
+| `openai` (activo) | `qwen/qwen3.8-27b` en Groq | Producción — plan gratis, sin VRAM |
+| `huggingface` | `meta-llama/Llama-3.1-8B-Instruct` | Producción — requiere crédito HF (las cuentas free ya no tienen) |
 | `ollama` | `llama3.1:8b` | Desarrollo local con GPU |
 
-**Embeddings:** `nomic-embed-text` via Ollama — siempre local, sin costo.
+**Embeddings:** `sentence-transformers/all-MiniLM-L6-v2` — siempre local, sin costo.
 
 ```python
-# .env
+# .env — Groq (o cualquier API OpenAI-compatible: OpenRouter, etc.)
+MODEL_PROVIDER=openai
+LLM_API_KEY=gsk_...                              # https://console.groq.com/keys
+LLM_BASE_URL=https://api.groq.com/openai/v1      # default
+LLM_MODEL=qwen/qwen3.8-27b                       # default
+
+# HuggingFace Inference Providers
 MODEL_PROVIDER=huggingface
 HF_INFERENCE_MODEL=meta-llama/Llama-3.1-8B-Instruct
 HF_TOKEN=hf_...
+HF_PROVIDER=auto   # o uno fijo (groq, deepinfra...) o fastest/cheapest
 
-# Para volver a Ollama local:
+# Ollama local:
 MODEL_PROVIDER=ollama
 MODEL_NAME=llama3.1:8b
 ```
 
-**Decisión técnica:** Se usa `InferenceClient` directo de `huggingface_hub` con
-`provider="novita"` — no `ChatHuggingFace` ni `HuggingFaceEndpoint`, porque ambos
-intentan descargar el tokenizador del modelo gated y fallan con 403.
+**Decisión técnica:** los providers remotos (`huggingface` y `openai`) usan el mismo
+cliente: `InferenceClient(base_url=...)` de `huggingface_hub` contra un endpoint
+OpenAI-compatible (`config.llm_endpoint()` devuelve base_url, key y modelo). No se usa
+`ChatHuggingFace` ni `HuggingFaceEndpoint`, porque intentan descargar el tokenizador del
+modelo gated y fallan con 403.
+
+**Historia (nov 2026):**
+- Originalmente estaba fijo `provider="novita"` en HF; Novita dejó de servir el modelo.
+- `InferenceClient(provider="auto")` no sirvió: la resolución client-side depende del
+  mapping del Hub, que venía vacío. Se pasó al router (`https://router.huggingface.co/v1`),
+  que elige proveedor del lado del servidor (`modelo` = auto, `modelo:groq` = fijo).
+- HF eliminó el crédito mensual gratis de las cuentas free (402 Payment Required), así
+  que se agregó `MODEL_PROVIDER=openai` y se usa Groq (plan gratis).
+- Groq ya no sirve Llama 3.1 8B; se eligió `qwen/qwen3.8-27b` sobre `openai/gpt-oss-20b`
+  porque gpt-oss inventaba tecnologías fuera del contexto y gasta ~5x más tokens.
+
+**Límites del plan gratis de Groq:** ~8000 tokens de entrada/min y 1000 requests/día por
+modelo. Una pregunta hace varias llamadas (generador + agente de salida, y reintentos si
+el agente rechaza), así que con tráfico seguido puede pegar 429: el agente de salida cae
+a la guardia determinista y el generador responde "Hay mucha demanda en este momento".
 
 ---
 

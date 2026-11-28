@@ -81,14 +81,16 @@ def init_llm_agente():
     pueden depender de que Ollama esté disponible ahí. En dev, si
     MODEL_PROVIDER=ollama, corren en Ollama local igual que el generador.
     """
-    if config.MODEL_PROVIDER == "huggingface":
+    if config.MODEL_PROVIDER in config.API_PROVIDERS:
         from huggingface_hub import InferenceClient
+
+        base_url, api_key, model = config.llm_endpoint()
 
         class _AgenteHF:
             def invoke(self, prompt: str) -> str:
-                client = InferenceClient(provider="novita", api_key=config.HF_TOKEN)
+                client = InferenceClient(base_url=base_url, api_key=api_key)
                 response = client.chat.completions.create(
-                    model=config.HF_INFERENCE_MODEL,
+                    model=model,
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=512,
                 )
@@ -102,5 +104,5 @@ def init_llm_agente():
 
     raise ValueError(
         f"MODEL_PROVIDER='{config.MODEL_PROVIDER}' no reconocido. "
-        "Valores válidos: 'huggingface' | 'ollama'"
+        "Valores válidos: 'huggingface' | 'openai' | 'ollama'"
     )

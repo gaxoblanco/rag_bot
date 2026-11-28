@@ -381,27 +381,30 @@ def _init_llm():
     Inicializa el modelo según MODEL_PROVIDER en config.
 
     Valores soportados en .env:
-        MODEL_PROVIDER=huggingface  — HuggingFace Inference API via Novita (producción)
+        MODEL_PROVIDER=huggingface  — HuggingFace Inference Providers (HF_PROVIDER, default auto)
+        MODEL_PROVIDER=openai       — API OpenAI-compatible (LLM_BASE_URL/LLM_API_KEY/LLM_MODEL: Groq, OpenRouter...)
         MODEL_PROVIDER=ollama       — Ollama local (desarrollo)
     """
-    if config.MODEL_PROVIDER == "huggingface":
+    if config.MODEL_PROVIDER in config.API_PROVIDERS:
         from langchain_core.language_models.llms import LLM
         from huggingface_hub import InferenceClient
         from typing import Optional, List
 
-        print(f"[llm] Provider: HuggingFace — {config.HF_INFERENCE_MODEL}")
+        base_url, api_key, model = config.llm_endpoint()
+        print(f"[llm] Provider: {config.MODEL_PROVIDER} ({base_url}) — {model}")
 
         class HFInferenceLLM(LLM):
-            model: str = config.HF_INFERENCE_MODEL
-            token: str = config.HF_TOKEN
+            model: str
+            token: str
+            base_url: str
 
             @property
             def _llm_type(self) -> str:
-                return "huggingface_inference"
+                return "openai_compatible_inference"
 
             def _call(self, prompt: str, stop: Optional[List[str]] = None, **kwargs) -> str:
                 client = InferenceClient(
-                    provider="novita",
+                    base_url=self.base_url,
                     api_key=self.token,
                 )
                 response = client.chat.completions.create(
@@ -411,7 +414,7 @@ def _init_llm():
                 )
                 return response.choices[0].message.content
 
-        return HFInferenceLLM()
+        return HFInferenceLLM(model=model, token=api_key, base_url=base_url)
 
     if config.MODEL_PROVIDER == "ollama":
         from langchain_ollama import OllamaLLM
@@ -424,7 +427,7 @@ def _init_llm():
 
     raise ValueError(
         f"MODEL_PROVIDER='{config.MODEL_PROVIDER}' no reconocido. "
-        "Valores válidos: 'huggingface' | 'ollama'"
+        "Valores válidos: 'huggingface' | 'openai' | 'ollama'"
     )
 
 # Inicialización lazy — se crean en el primer uso
